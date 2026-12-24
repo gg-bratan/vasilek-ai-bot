@@ -1,0 +1,35 @@
+name: Vasek AI bot
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bot.yml'
+      - 'bot.py'
+  schedule:
+    - cron: '0 */5 * * *'
+
+concurrency:
+  group: vasilek-ai-bot
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python bot.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
+          GIGACHAT_MODEL: GigaChat-4-708B-A41B
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
