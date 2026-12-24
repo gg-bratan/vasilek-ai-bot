@@ -3,8 +3,8 @@
 Telegram-бот-собеседник на aiogram 3 и GigaChat API (AI Studio), а также мини-приложение на GitHub Pages с играми (шахматы и шашки с ИИ).
 
 - **Бот в Telegram:** `@Васёк` (меню-кнопка «Васёк» и кнопка «🌼 Открыть приложение»)
-- **Мини-приложение (GitHub Pages):** https://ferch-ai.github.io/vasilek-ai-bot/
-- **Репозиторий:** https://github.com/ferch-ai/vasilek-ai-bot
+- **Мини-приложение (GitHub Pages):** https://ajhfk2012.github.io/vasilek-ai-bot/
+- **Репозиторий:** https://github.com/gg-bratan/vasilek-ai-bot
 
 ## Возможности бота
 
