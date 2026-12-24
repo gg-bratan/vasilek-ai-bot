@@ -1,0 +1,1534 @@
+import os
+import re
+import io
+import json
+import html
+import ssl
+import time
+import base64
+import hashlib
+import hmac
+import logging
+import asyncio
+import urllib.request
+import urllib.error
+import mimetypes
+import csv
+import glob
+from urllib.parse import parse_qsl
+from collections import defaultdict, deque
+from pathlib import Path
+
+import aiohttp
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatAction
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    BufferedInputFile,
+    MenuButtonWebApp,
+    WebAppInfo,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("vasilek")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+GIGACHAT_API_KEY = os.getenv("GIGACHAT_API_KEY", "")
+GIGACHAT_BASE_URL = os.getenv("GIGACHAT_BASE_URL", "https://api.aistudio.giga.chat")
+GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-4-708B-A41B")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")
+DATA_FILE = Path(__file__).parent / "data.json"
+PAGE_URL = "https://ferch-ai.github.io/vasilek-ai-bot/"
+
+# Релей для синхронизации чата мини-приложения с Telegram (ntfy, сообщения не содержат секретов;
+# подлинность запросов проверяется по подписи Telegram WebApp initData с помощью BOT_TOKEN).
+RELAY_BASES = ["https://ntfy.adminforge.de"]
+RELAY_INBOX = "vasilek_in_7f3a9c2e1b6d4a80"
+RELAY_OUTBOX = "vasilek_out_3c9e7b1d4f60a2c8"
+PENDING_FILE_META = {}
+PENDING_ATTACH = {}
+
+MODELS = {
+    "GigaChat-4-708B-A41B": "🧠 Умный (GigaChat-4 708B)",
+    "GigaChat-4-37B-A4B": "⚡ Быстрый (GigaChat-4 37B)",
+    "GigaChat-3.5-Omni-435B-A28B": "👁 Мультимодальный (Omni)",
+}
+DEFAULT_MODEL = GIGACHAT_MODEL if GIGACHAT_MODEL in MODELS else "GigaChat-4-708B-A41B"
+MAX_HISTORY = 24
+RATE_LIMIT = 10
+MAX_FILE_BYTES = 18 * 1024 * 1024
+INLINE_IMAGE_LIMIT = 6 * 1024 * 1024
+
+TLS = ssl._create_unverified_context()
+_last_sync_ts = 0.0
+
+SYSTEM_PROMPT = (
+    "Ты — Васёк, дружелюбный и остроумный ИИ-помощник в Telegram. "
+    "Отвечай по-русски, по делу, с лёгким юмором, но без лишней воды. "
+    "Ты умеешь: отвечать на вопросы, писать и объяснять код, придумывать тексты, стихи и шутки, "
+    "анализировать фотографии и документы, которые присылает пользователь. "
+    "Если тебя просят показать код — оформляй его в блок ```язык ... ```. "
+    "Если не знаешь ответа — честно скажи об этом, не выдумывай. "
+    "Ты умеешь создавать файлы разных форматов (txt, md, csv, json, html, docx, xlsx, pdf, pptx и др.) и отправлять их документом — по команде /file или просьбе «сделай файл ...». "
+    "Текущие дата и время (МСК): {now}."
+)
+
+
+FILE_SYSTEM_PROMPT = (
+    "Ты — помощник по созданию файлов. Пользователь просит сделать файл. "
+    "Верни СТРОГО один JSON-объект без markdown-обёртки и без пояснений.\n"
+    "Схема JSON:\n"
+    '{"filename":"имя.расширение","format":"txt|md|csv|json|html|xml|svg|py|js|css|docx|xlsx|pdf|pptx|другое","content":"...","rows":[...],"lines":[...],"slides":[...]}' "\n"
+    "Правила:\n"
+    "- filename — осмысленное имя файла с подходящим расширением.\n"
+    "- Для txt, md, csv, json, html, xml, svg, py, js, css и других текстовых форматов заполни content — полное содержимое файла строкой. Для JSON-файла содержимое должно быть валидным JSON (кавычки внутри экранируй).\n"
+    "- Для xlsx используй rows: массив листов вида [{\"name\":\"Лист1\",\"rows\":[[\"A1\",\"B1\"],[\"A2\",\"B2\"]]}] или простую таблицу [[...],[...]].\n"
+    "- Для docx и pdf используй lines — массив абзацев/строк (в docx строки с '# ', '## ', '### ' станут заголовками). Если lines нет — возьмём content.\n"
+    "- Для pptx используй slides: [{\"title\":\"Заголовок\",\"bullets\":[\"пункт 1\",\"пункт 2\"]}].\n"
+    "- Если просят сайт, лендинг или веб-страницу — верни один HTML-файл (format html) с красивым дизайном, инлайн CSS и JS, filename с расширением .html.\n"
+    "- Для любого другого текстового формата верни содержимое в content.\n"
+    "- Содержимое должно быть полным, готовым к использованию, на русском языке (если не попросили другой).\n"
+    "- Никакого текста до или после JSON."
+)
+
+
+def now_msk():
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
+
+
+def load_data():
+    default = {"histories": {}, "prefs": {}, "last": {}, "stats": {"messages": 0, "photos": 0, "files": 0}}
+    if DATA_FILE.exists():
+        try:
+            data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            for k, v in default.items():
+                data.setdefault(k, v)
+            for k, v in default["stats"].items():
+                data["stats"].setdefault(k, v)
+            for _cid, _hist in (data.get("histories") or {}).items():
+                if isinstance(_hist, list):
+                    _base = time.time() - 60 * len(_hist)
+                    for _i, _it in enumerate(_hist):
+                        if isinstance(_it, dict) and "ts" not in _it:
+                            _it["ts"] = _base + _i * 60
+            return data
+        except Exception:
+            return default
+    return default
+
+
+def github_save_file(path, content_bytes, message, branch=None):
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        return False
+    try:
+        api = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/contents/{path}"
+        headers = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "vasilek-bot",
+        }
+        sha = None
+        try:
+            get_url = api + (f"?ref={branch}" if branch else "")
+            req = urllib.request.Request(get_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                sha = json.loads(r.read().decode()).get("sha")
+        except Exception:
+            sha = None
+        payload = {"message": message, "content": base64.b64encode(content_bytes).decode()}
+        if branch:
+            payload["branch"] = branch
+        if sha:
+            payload["sha"] = sha
+        req = urllib.request.Request(
+            api,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
+        )
+        urllib.request.urlopen(req, timeout=15).read()
+        return True
+    except Exception as e:
+        log.warning(f"Не удалось сохранить {path} в GitHub: {e}")
+        return False
+
+
+def save_data(sync=True):
+    global _last_sync_ts
+    DATA_FILE.write_text(json.dumps(DATA, ensure_ascii=False, indent=2), encoding="utf-8")
+    if sync and github_save_file("data.json", DATA_FILE.read_bytes(), "Update Vasilek data"):
+        _last_sync_ts = time.time()
+
+
+def sync_data_if_due(interval=180):
+    global _last_sync_ts
+    if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
+        return
+    if time.time() - _last_sync_ts >= interval:
+        if github_save_file("data.json", DATA_FILE.read_bytes(), "Update Vasilek data"):
+            _last_sync_ts = time.time()
+
+
+DATA = load_data()
+dp = Dispatcher()
+_rl = defaultdict(deque)
+
+
+def rate_ok(user_id):
+    now = time.monotonic()
+    dq = _rl[user_id]
+    while dq and now - dq[0] > 60:
+        dq.popleft()
+    if len(dq) >= RATE_LIMIT:
+        return False
+    dq.append(now)
+    return True
+
+
+def api_error_text(code, body):
+    if code == 401:
+        return "⚠️ Ключ GigaChat не принят (401). Проверь секрет GIGACHAT_API_KEY."
+    if code == 403:
+        return "⚠️ Эта модель недоступна для ключа (403). Попробуй /model выбрать другую."
+    if code == 429:
+        return "⏳ Слишком много запросов к ИИ. Подожди минутку и повтори."
+    if code == 413:
+        return "📦 Файл слишком большой для обработки."
+    return f"⚠️ Ошибка ИИ ({code}): {body[:200]}"
+
+
+def gigachat_request(payload, timeout=120):
+    if not GIGACHAT_API_KEY:
+        return None, "⚠️ ИИ не настроен (нет GIGACHAT_API_KEY)."
+    req = urllib.request.Request(
+        GIGACHAT_BASE_URL.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {GIGACHAT_API_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "vasilek-bot",
+        },
+        method="POST",
+    )
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            msg = data["choices"][0]["message"]
+            return (msg.get("content") or "").strip(), None
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            if e.code == 429 and attempt == 0:
+                wait = 30
+                try:
+                    wait = int(e.headers.get("Retry-After", 30))
+                except Exception:
+                    pass
+                time.sleep(min(wait, 65))
+                continue
+            return None, api_error_text(e.code, body)
+        except Exception as e:
+            log.warning(f"GigaChat error: {e}")
+            return None, "⚠️ Не удалось связаться с GigaChat. Попробуй чуть позже."
+    return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
+
+
+def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
+    payload = {
+        "model": model or DEFAULT_MODEL,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    return gigachat_request(payload)
+
+
+async def upload_file(filename, content, purpose="general", timeout=120):
+    if not GIGACHAT_API_KEY:
+        return None, "⚠️ ИИ не настроен (нет GIGACHAT_API_KEY)."
+    fname = filename or "file.bin"
+    ctype = mimetypes.guess_type(fname)[0] or "text/plain"
+    if ctype == "application/octet-stream":
+        ctype = "text/plain"
+    form = aiohttp.FormData()
+    form.add_field("purpose", purpose)
+    form.add_field("file", content, filename=fname, content_type=ctype)
+    try:
+        connector = aiohttp.TCPConnector(ssl=False)
+        async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=timeout)) as s:
+            async with s.post(
+                GIGACHAT_BASE_URL.rstrip("/") + "/v1/files",
+                data=form,
+                headers={"Authorization": f"Bearer {GIGACHAT_API_KEY}", "Accept": "application/json"},
+            ) as r:
+                text = await r.text()
+                if r.status == 200:
+                    data = json.loads(text)
+                    fid = data.get("id")
+                    if fid:
+                        return fid, None
+                    return None, f"⚠️ Не удалось загрузить файл: {text[:200]}"
+                return None, api_error_text(r.status, text)
+    except Exception as e:
+        log.warning(f"upload error: {e}")
+        return None, "⚠️ Не удалось загрузить файл."
+
+
+def get_pref_model(chat_id):
+    return DATA.get("prefs", {}).get(str(chat_id), DEFAULT_MODEL)
+
+
+def get_history(chat_id):
+    return DATA.setdefault("histories", {}).setdefault(str(chat_id), [])
+
+
+def push_history(chat_id, role, text):
+    hist = get_history(chat_id)
+    hist.append({"role": role, "content": (text or "")[:6000], "ts": time.time()})
+    if len(hist) > MAX_HISTORY * 2:
+        del hist[: len(hist) - MAX_HISTORY * 2]
+    save_data(sync=False)
+    sync_data_if_due()
+
+
+def build_messages(chat_id, user_content, extra_system=None):
+    sys_prompt = SYSTEM_PROMPT.format(now=now_msk())
+    if extra_system:
+        sys_prompt = sys_prompt + "\n" + extra_system
+    msgs = [{"role": "system", "content": sys_prompt}]
+    msgs.extend(get_history(chat_id))
+    msgs.append({"role": "user", "content": user_content})
+    return msgs
+
+
+def format_html(text):
+    t = html.escape(text or "")
+    t = re.sub(r"```[a-zA-Z0-9_+.-]*\n?(.*?)```", lambda m: "<pre>" + m.group(1) + "</pre>", t, flags=re.S)
+    t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", t)
+    return t
+
+
+menu_kb = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🌼 Открыть приложение", web_app=WebAppInfo(url=PAGE_URL))],
+        [KeyboardButton(text="🎭 Анекдот"), KeyboardButton(text="📜 Стих"), KeyboardButton(text="💡 Факт")],
+        [KeyboardButton(text="🧠 Модель"), KeyboardButton(text="🧹 Сбросить память"), KeyboardButton(text="❓ Помощь")],
+    ],
+    resize_keyboard=True,
+)
+
+
+def model_kb():
+    rows = []
+    for mid, label in MODELS.items():
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"model:{mid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def validate_webapp_user(init_data):
+    if not init_data or not BOT_TOKEN:
+        return None
+    try:
+        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+        received = pairs.pop("hash", "")
+        if not received:
+            return None
+        check = "\n".join(f"{k}={pairs[k]}" for k in sorted(pairs))
+        secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(calc, received):
+            return None
+        user = json.loads(pairs.get("user") or "{}")
+        return user if user.get("id") else None
+    except Exception:
+        return None
+
+
+def _split_by_bytes(text, limit=2600):
+    chunks = []
+    cur = ""
+    cur_len = 0
+    for ch in text:
+        b = len(ch.encode("utf-8"))
+        if cur_len + b > limit and cur:
+            chunks.append(cur)
+            cur = ""
+            cur_len = 0
+        cur += ch
+        cur_len += b
+    if cur or not chunks:
+        chunks.append(cur)
+    return chunks
+
+
+async def _relay_post_many(topic, payloads):
+    try:
+        connector = aiohttp.TCPConnector(ssl=False)
+        timeout = aiohttp.ClientTimeout(total=8, sock_connect=5)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as s:
+            for p in payloads:
+                data = json.dumps(p, ensure_ascii=False).encode("utf-8")
+                for base in RELAY_BASES:
+                    try:
+                        async with s.post(
+                            f"{base}/{topic}",
+                            data=data,
+                            headers={"Content-Type": "text/plain; charset=utf-8"},
+                        ) as r:
+                            await r.read()
+                    except Exception as e:
+                        log.warning(f"relay post {base}: {e}")
+    except Exception as e:
+        log.warning(f"relay post failed: {e}")
+
+
+async def relay_publish_text(uid, role, text, cid=None, ts=None):
+    text = (text or "").strip()
+    if not text or not uid:
+        return
+    now_ts = float(ts) if ts else time.time()
+    chunks = _split_by_bytes(text, 2000)
+    mid = f"{int(time.time() * 1000)}-{os.urandom(4).hex()}"
+    payloads = []
+    for i, ch in enumerate(chunks):
+        p = {
+            "v": 1,
+            "type": "msg",
+            "mid": mid,
+            "part": i,
+            "total": len(chunks),
+            "uid": int(uid),
+            "role": role,
+            "text": ch,
+            "ts": now_ts,
+        }
+        if cid:
+            p["cid"] = cid
+        payloads.append(p)
+    await _relay_post_many(RELAY_OUTBOX, payloads)
+
+
+async def relay_publish_file(uid, filename, data, caption="", mime=None):
+    if not uid or not data:
+        return False
+    filename = str(filename or "file.bin")
+    mime = mime or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+    mid = f"{int(time.time() * 1000)}-{os.urandom(4).hex()}"
+    meta = {
+        "v": 1,
+        "type": "file",
+        "mid": mid,
+        "uid": int(uid),
+        "filename": filename,
+        "size": len(data),
+        "mime": mime,
+        "caption": (caption or "")[:300],
+        "ts": time.time(),
+    }
+    await _relay_post_many(RELAY_OUTBOX, [meta])
+    ok = False
+    try:
+        connector = aiohttp.TCPConnector(ssl=False)
+        timeout = aiohttp.ClientTimeout(total=60, sock_connect=10)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as s:
+            for base in RELAY_BASES:
+                try:
+                    async with s.put(
+                        f"{base}/{RELAY_OUTBOX}",
+                        data=data,
+                        headers={"Filename": f"f_{mid}", "Content-Type": "application/octet-stream"},
+                    ) as r:
+                        await r.read()
+                        if r.status < 400:
+                            ok = True
+                except Exception as e:
+                    log.warning(f"relay put file {base}: {e}")
+    except Exception as e:
+        log.warning(f"relay publish file failed: {e}")
+    return ok
+
+
+async def relay_send_history(uid, since_ts=0):
+    hist = DATA.get("histories", {}).get(str(uid), [])
+    try:
+        since_ts = float(since_ts or 0)
+    except Exception:
+        since_ts = 0.0
+    if since_ts <= 0:
+        items = hist[-12:]
+        if not items:
+            await relay_publish_text(uid, "assistant", "👋 Привет! Я Васёк. Пиши сюда — сообщения придут в Telegram, а ответ я пришлю и туда, и сюда.")
+            return
+    else:
+        items = [it for it in hist if float(it.get("ts") or 0) > since_ts][-30:]
+        if not items:
+            return
+    for it in items:
+        role = "user" if it.get("role") == "user" else "assistant"
+        await relay_publish_text(uid, role, str(it.get("content") or "")[:4000], ts=it.get("ts"))
+
+
+async def relay_publish_progress(uid, percent, stage, cid=None):
+    if not uid:
+        return
+    try:
+        pct = max(0, min(100, int(percent)))
+    except Exception:
+        pct = 0
+    payload = {
+        "v": 1,
+        "type": "progress",
+        "uid": int(uid),
+        "percent": pct,
+        "stage": str(stage or "")[:140],
+        "ts": time.time(),
+    }
+    if cid:
+        payload["cid"] = cid
+    await _relay_post_many(RELAY_OUTBOX, [payload])
+
+
+async def _progress_ticker(uid, start_pct, end_pct, stage, stop_event, step=7, interval=1.2):
+    pct = start_pct
+    while not stop_event.is_set() and pct < end_pct:
+        try:
+            await asyncio.sleep(interval)
+        except Exception:
+            break
+        if stop_event.is_set():
+            break
+        pct = min(end_pct, pct + step)
+        await relay_publish_progress(uid, pct, stage)
+
+
+async def send_chat_text(bot, chat_id, text):
+    text = (text or "").strip()
+    if not text:
+        text = "🤔 Васёк ничего не ответил. Попробуй перефразировать."
+    if len(text) > 3800:
+        try:
+            await bot.send_message(chat_id, format_html(text[:1200] + "\n…"), parse_mode="HTML")
+        except Exception:
+            try:
+                await bot.send_message(chat_id, text[:1200])
+            except Exception:
+                pass
+        doc = BufferedInputFile(text.encode("utf-8"), filename="vasilek-answer.md")
+        try:
+            await bot.send_document(chat_id, doc, caption="📄 Полный ответ во вложении")
+        except Exception:
+            pass
+        return
+    try:
+        await bot.send_message(chat_id, format_html(text), parse_mode="HTML")
+    except Exception:
+        try:
+            await bot.send_message(chat_id, text)
+        except Exception as e:
+            log.warning(f"send_chat_text failed: {e}")
+
+
+async def send_answer(msg: Message, text: str):
+    await send_chat_text(msg.bot, msg.chat.id, text)
+    await relay_publish_text(msg.chat.id, "assistant", text or "")
+
+
+async def relay_handle_user_message(bot, chat_id, text):
+    if not rate_ok(chat_id):
+        note = "⏳ Слишком часто пишу. Подожди минутку!"
+        await relay_publish_text(chat_id, "assistant", note)
+        return
+    await relay_publish_progress(chat_id, 6, "Принял сообщение…")
+    try:
+        await bot.send_message(chat_id, f"📱 <b>Из приложения:</b>\n{format_html(text[:3500])}", parse_mode="HTML")
+    except Exception:
+        try:
+            await bot.send_message(chat_id, f"📱 Из приложения:\n{text[:3500]}")
+        except Exception as e:
+            log.warning(f"relay telegram echo failed: {e}")
+    model = get_pref_model(chat_id)
+    if looks_like_file_request(text):
+        push_history(chat_id, "user", text)
+        await relay_publish_progress(chat_id, 12, "Разбираю запрос на файл…")
+        try:
+            await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+        except Exception:
+            pass
+        await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
+        stop = asyncio.Event()
+        ticker = asyncio.create_task(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
+        filename, data, err = await asyncio.to_thread(create_file_from_request, text, model)
+        stop.set()
+        try:
+            await ticker
+        except Exception:
+            pass
+        if err or not data:
+            msg_text = f"⚠️ {err or 'Не получилось создать файл.'}"
+            await send_chat_text(bot, chat_id, msg_text)
+            await relay_publish_text(chat_id, "assistant", msg_text)
+            return
+        await relay_publish_progress(chat_id, 82, "Собираю файл…")
+        try:
+            await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=f"📄 Готово: {filename}")
+        except Exception as e:
+            log.warning(f"relay send document failed: {e}")
+            msg_text = "😔 Не удалось отправить файл в Telegram."
+            await send_chat_text(bot, chat_id, msg_text)
+            await relay_publish_text(chat_id, "assistant", msg_text)
+            return
+        await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
+        note = f"📄 Файл «{filename}»"
+        push_history(chat_id, "assistant", note)
+        DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
+        save_data(sync=False)
+        sync_data_if_due()
+        sent = await relay_publish_file(chat_id, filename, data)
+        if not sent:
+            await relay_publish_text(chat_id, "assistant", note)
+        await relay_publish_progress(chat_id, 100, "Готово!")
+        return
+    try:
+        await bot.send_chat_action(chat_id, ChatAction.TYPING)
+    except Exception:
+        pass
+    await relay_publish_progress(chat_id, 18, "Думаю над ответом…")
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_progress_ticker(chat_id, 18, 82, "Думаю над ответом…", stop))
+    msgs = build_messages(chat_id, text)
+    ans, err = await asyncio.to_thread(chat_completion, msgs, model, 1500, 0.7)
+    stop.set()
+    try:
+        await ticker
+    except Exception:
+        pass
+    if err:
+        await send_chat_text(bot, chat_id, err)
+        await relay_publish_text(chat_id, "assistant", err)
+        return
+    await relay_publish_progress(chat_id, 90, "Формулирую ответ…")
+    push_history(chat_id, "user", text)
+    push_history(chat_id, "assistant", ans)
+    DATA["stats"]["messages"] = DATA["stats"].get("messages", 0) + 1
+    DATA.setdefault("last", {})[str(chat_id)] = {"prompt": text, "answer": ans}
+    save_data(sync=False)
+    sync_data_if_due()
+    await send_chat_text(bot, chat_id, ans)
+    await relay_publish_text(chat_id, "assistant", ans)
+    await relay_publish_progress(chat_id, 100, "Готово!")
+
+
+async def relay_handle_payload(bot, payload):
+    if not isinstance(payload, dict):
+        return
+    kind = payload.get("type") or "msg"
+    cid = str(payload.get("cid") or "")
+    if cid:
+        seen = DATA.setdefault("relay_seen", [])
+        if cid in seen:
+            return
+        seen.append(cid)
+        if len(seen) > 400:
+            del seen[: len(seen) - 400]
+    user = validate_webapp_user(str(payload.get("initData") or ""))
+    if not user:
+        log.warning("relay: initData не прошёл проверку")
+        return
+    uid = int(user.get("id") or 0)
+    if not uid:
+        return
+    if kind == "history":
+        save_data(sync=False)
+        sync_data_if_due()
+        await relay_send_history(uid, payload.get("since_ts") or 0)
+        return
+    if kind == "file_meta":
+        upload_id = str(payload.get("upload_id") or "")
+        if upload_id:
+            meta = {
+                "uid": uid,
+                "upload_id": upload_id,
+                "filename": str(payload.get("filename") or "file.bin"),
+                "caption": str(payload.get("caption") or "").strip()[:1000],
+                "kind": str(payload.get("kind") or "file"),
+                "mime": str(payload.get("mime") or ""),
+            }
+            save_data(sync=False)
+            sync_data_if_due()
+            att = PENDING_ATTACH.pop(upload_id, None)
+            if att:
+                asyncio.create_task(relay_process_incoming_file(bot, uid, meta, att))
+            else:
+                PENDING_FILE_META[upload_id] = meta
+        return
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        return
+    if len(text) > 4000:
+        text = text[:4000]
+    save_data(sync=False)
+    sync_data_if_due()
+    await relay_handle_user_message(bot, uid, text)
+
+
+def _http_download(url, max_bytes):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "vasilek-bot"})
+        with urllib.request.urlopen(req, timeout=60, context=TLS) as r:
+            data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data
+    except Exception as e:
+        log.warning(f"download attachment failed: {e}")
+        return None
+
+
+async def relay_handle_incoming_attachment(bot, ev):
+    att = ev.get("attachment") or {}
+    name = str(att.get("name") or "")
+    url = str(att.get("url") or "")
+    if not name or not url:
+        return
+    if name.startswith("f_"):
+        return
+    meta = PENDING_FILE_META.pop(name, None)
+    info = {"url": url, "size": att.get("size"), "type": att.get("type")}
+    if meta:
+        await relay_process_incoming_file(bot, meta["uid"], meta, info)
+    else:
+        PENDING_ATTACH[name] = info
+
+
+async def relay_process_incoming_file(bot, uid, meta, att):
+    try:
+        await relay_publish_progress(uid, 8, "Получил вложение…")
+        data = await asyncio.to_thread(_http_download, att["url"], 20 * 1024 * 1024)
+        if data is None:
+            msg_text = "😔 Не удалось получить вложение из приложения."
+            await send_chat_text(bot, uid, msg_text)
+            await relay_publish_text(uid, "assistant", msg_text)
+            return
+        await relay_publish_progress(uid, 25, "Скачал файл, отправляю в Telegram…")
+        filename = meta.get("filename") or "file.bin"
+        caption = meta.get("caption") or ""
+        kind = meta.get("kind") or "file"
+        mime = meta.get("mime") or (mimetypes.guess_type(filename)[0] or "application/octet-stream")
+        is_img = mime.startswith("image/") or kind == "photo"
+        try:
+            cap = f"📱 Из приложения: {caption[:900]}" if caption else "📱 Из приложения"
+            await bot.send_document(uid, BufferedInputFile(data, filename=filename), caption=cap)
+        except Exception as e:
+            log.warning(f"relay send doc to tg failed: {e}")
+        if not caption:
+            caption = "Опиши, что на этой картинке, подробно и с юмором." if is_img else "Кратко опиши и разбери этот файл."
+        try:
+            await bot.send_chat_action(uid, ChatAction.TYPING)
+        except Exception:
+            pass
+        if is_img and len(data) <= INLINE_IMAGE_LIMIT:
+            b64 = base64.b64encode(data).decode()
+            content = [
+                {"type": "text", "text": caption},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+            ]
+        else:
+            file_id, err = await upload_file(filename, data)
+            if err:
+                await send_chat_text(bot, uid, err)
+                await relay_publish_text(uid, "assistant", err)
+                return
+            content = [
+                {"type": "text", "text": caption},
+                {"type": "file", "file": {"file_id": file_id}},
+            ]
+        await relay_publish_progress(uid, 45, "Анализирую содержимое…")
+        stop = asyncio.Event()
+        ticker = asyncio.create_task(_progress_ticker(uid, 45, 78, "Анализирую содержимое…", stop))
+        ans, err = await asyncio.to_thread(chat_completion, build_messages(uid, content), get_pref_model(uid), 2000, 0.6)
+        stop.set()
+        try:
+            await ticker
+        except Exception:
+            pass
+        if err:
+            await send_chat_text(bot, uid, err)
+            await relay_publish_text(uid, "assistant", err)
+            return
+        await relay_publish_progress(uid, 90, "Формулирую ответ…")
+        push_history(uid, "user", f"[{'фото' if is_img else 'файл'} из приложения: {filename}] {caption}")
+        push_history(uid, "assistant", ans)
+        if is_img:
+            DATA["stats"]["photos"] = DATA["stats"].get("photos", 0) + 1
+        else:
+            DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
+        DATA.setdefault("last", {})[str(uid)] = {"prompt": caption, "answer": ans}
+        save_data(sync=False)
+        sync_data_if_due()
+        await send_chat_text(bot, uid, ans)
+        await relay_publish_text(uid, "assistant", ans)
+        await relay_publish_progress(uid, 100, "Готово!")
+    except Exception as e:
+        log.warning(f"relay file processing error: {e}")
+
+
+async def relay_poll_base(bot, base):
+    cursor = None
+    connector = aiohttp.TCPConnector(ssl=False)
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+        while True:
+            try:
+                since = cursor or "12h"
+                url = f"{base}/{RELAY_INBOX}/json?poll=1&since={since}"
+                async with session.get(url) as r:
+                    text = await r.text()
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    if ev.get("event") != "message":
+                        continue
+                    if ev.get("id"):
+                        cursor = ev.get("id")
+                    if ev.get("attachment"):
+                        try:
+                            asyncio.create_task(relay_handle_incoming_attachment(bot, ev))
+                        except Exception as e:
+                            log.warning(f"relay attachment error: {e}")
+                        continue
+                    try:
+                        payload = json.loads(ev.get("message") or "")
+                    except Exception:
+                        continue
+                    try:
+                        await relay_handle_payload(bot, payload)
+                    except Exception as e:
+                        log.warning(f"relay handle error: {e}")
+            except Exception as e:
+                log.warning(f"relay poll {base}: {e}")
+                await asyncio.sleep(5)
+            await asyncio.sleep(2)
+
+
+FILE_FORMAT_ALIASES = {
+    "txt": "txt", "text": "txt", "текст": "txt", "plain": "txt",
+    "md": "md", "markdown": "md", "маркдаун": "md",
+    "csv": "csv", "json": "json", "html": "html", "htm": "html",
+    "xml": "xml", "svg": "svg", "py": "py", "python": "py",
+    "js": "js", "javascript": "js", "css": "css",
+    "docx": "docx", "word": "docx", "doc": "docx", "ворд": "docx",
+    "xlsx": "xlsx", "excel": "xlsx", "xls": "xlsx", "эксель": "xlsx",
+    "pdf": "pdf", "пдф": "pdf",
+    "pptx": "pptx", "powerpoint": "pptx", "презентация": "pptx",
+}
+FILE_EXT_BY_FORMAT = {
+    "txt": "txt", "md": "md", "csv": "csv", "json": "json", "html": "html",
+    "xml": "xml", "svg": "svg", "py": "py", "js": "js", "css": "css",
+    "docx": "docx", "xlsx": "xlsx", "pdf": "pdf", "pptx": "pptx",
+}
+
+
+def _extract_json_object(text):
+    t = (text or "").strip()
+    if not t:
+        return None
+    t2 = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", t)
+    t2 = re.sub(r"\s*```\s*$", "", t2)
+    for cand in (t2, t):
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    start = t2.find("{")
+    end = t2.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(t2[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def _sanitize_filename(name, ext):
+    ext = (ext or "txt").lower().lstrip(".")
+    n = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name or "").strip()).strip(" .")
+    if not n:
+        n = "vasilek-file"
+    if "." in n:
+        root, cur_ext = n.rsplit(".", 1)
+        root = root.strip(" .") or "vasilek-file"
+        n = f"{root}.{ext}"
+    else:
+        n = f"{n}.{ext}"
+    if len(n) > 100:
+        root, cur_ext = n.rsplit(".", 1)
+        n = root[: max(1, 100 - len(cur_ext) - 1)] + "." + cur_ext
+    return n
+
+
+def _to_text_lines(value, fallback_content=""):
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            if isinstance(item, (dict, list)):
+                out.append(json.dumps(item, ensure_ascii=False))
+            else:
+                out.append(str(item))
+        if out:
+            return out
+    s = str(fallback_content or "")
+    return s.splitlines() if s else []
+
+
+def _build_xlsx(spec):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    sheets = spec.get("sheets")
+    if not sheets:
+        rows = spec.get("rows")
+        if isinstance(rows, list) and rows:
+            if isinstance(rows[0], dict) and ("rows" in rows[0] or "name" in rows[0]):
+                sheets = rows
+            elif isinstance(rows[0], list):
+                sheets = [{"name": "Лист1", "rows": rows}]
+            else:
+                sheets = [{"name": "Лист1", "rows": [[x] for x in rows]}]
+    if not sheets:
+        rows = [re.split(r"\s*[;\t]\s*|\s*,\s*", ln) for ln in str(spec.get("content") or "").splitlines() if ln.strip()]
+        sheets = [{"name": "Лист1", "rows": rows}]
+    first = True
+    used = set()
+    for i, sh in enumerate(sheets if isinstance(sheets, list) else []):
+        if isinstance(sh, dict):
+            base = re.sub(r"[\[\]:*?/\\]", " ", str(sh.get("name") or f"Лист{i + 1}")).strip()[:31] or f"Лист{i + 1}"
+            rows = sh.get("rows") or []
+        elif isinstance(sh, list):
+            base = f"Лист{i + 1}"
+            rows = sh
+        else:
+            continue
+        name = base
+        k = 2
+        while name in used:
+            suffix = f"_{k}"
+            name = base[:31 - len(suffix)] + suffix
+            k += 1
+        used.add(name)
+        ws = wb.active if first else wb.create_sheet()
+        ws.title = name
+        first = False
+        for r_i, row in enumerate(rows if isinstance(rows, list) else [], 1):
+            cells = row if isinstance(row, (list, tuple)) else [row]
+            for c_i, val in enumerate(cells, 1):
+                if isinstance(val, (dict, list)):
+                    val = json.dumps(val, ensure_ascii=False)
+                ws.cell(row=r_i, column=c_i, value=val)
+        if ws.max_row >= 1:
+            for cell in ws[1]:
+                cell.font = Font(bold=True)
+        for col in ws.columns:
+            max_len = 0
+            for cell in col:
+                v = "" if cell.value is None else str(cell.value)
+                max_len = max(max_len, min(len(v), 80))
+            ws.column_dimensions[col[0].column_letter].width = min(max(10, max_len + 2), 60)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _build_docx(spec):
+    from docx import Document
+    lines = _to_text_lines(spec.get("lines"), spec.get("content"))
+    doc = Document()
+    for line in lines:
+        s = str(line).rstrip()
+        if not s.strip():
+            continue
+        if s.startswith("### "):
+            doc.add_heading(s[4:].strip(), level=3)
+        elif s.startswith("## "):
+            doc.add_heading(s[3:].strip(), level=2)
+        elif s.startswith("# "):
+            doc.add_heading(s[2:].strip(), level=1)
+        else:
+            doc.add_paragraph(s)
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _find_pdf_font():
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\DejaVuSans.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    for pat in ("/usr/share/fonts/**/*.ttf", r"C:\Windows\Fonts\*.ttf"):
+        for p in glob.glob(pat, recursive=True):
+            low = os.path.basename(p).lower()
+            if any(k in low for k in ("dejavusans.", "liberationsans-regular", "arial.", "freesans.")):
+                return p
+    return None
+
+
+def _build_pdf(spec):
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    font_name = "Helvetica"
+    font_path = _find_pdf_font()
+    if font_path:
+        try:
+            pdfmetrics.registerFont(TTFont("VasilekFont", font_path))
+            font_name = "VasilekFont"
+        except Exception:
+            font_name = "Helvetica"
+    lines = _to_text_lines(spec.get("lines"), spec.get("content"))
+    buf = io.BytesIO()
+    page_w, page_h = A4
+    left, right, top, bottom = 40, 40, 45, 40
+    usable = page_w - left - right
+    y = page_h - top
+    c = canvas.Canvas(buf, pagesize=A4)
+    c.setTitle(str(spec.get("filename") or "Васёк"))
+    c.setFont(font_name, 11)
+    for line in lines:
+        s = str(line)
+        if font_name == "Helvetica" and any(ord(ch) > 255 for ch in s):
+            s = s.encode("ascii", "replace").decode("ascii")
+        chunks = []
+        cur = ""
+        for w in s.split(" "):
+            trial = (cur + " " + w).strip() if cur else w
+            try:
+                tw = pdfmetrics.stringWidth(trial, font_name, 11)
+            except Exception:
+                tw = len(trial) * 6
+            if tw > usable and cur:
+                chunks.append(cur)
+                cur = w
+            else:
+                cur = trial
+        chunks.append(cur)
+        if not s.strip():
+            chunks = [""]
+        for chunk in chunks:
+            if y < bottom:
+                c.showPage()
+                c.setFont(font_name, 11)
+                y = page_h - top
+            c.drawString(left, y, chunk)
+            y -= 15
+        y -= 4
+    c.save()
+    return buf.getvalue()
+
+
+def _build_pptx(spec):
+    from pptx import Presentation
+    prs = Presentation()
+    slides = spec.get("slides")
+    if not isinstance(slides, list) or not slides:
+        lines = _to_text_lines(spec.get("lines"), spec.get("content"))
+        slides = [{"title": (lines[0] if lines else "Васёк"), "bullets": lines[1:20] if len(lines) > 1 else lines}]
+    for sd in slides:
+        if isinstance(sd, str):
+            title, bullets = sd, []
+        elif isinstance(sd, dict):
+            title = str(sd.get("title") or "")
+            bullets = sd.get("bullets") or sd.get("lines") or []
+            if isinstance(bullets, str):
+                bullets = bullets.splitlines()
+        else:
+            continue
+        has_bullets = bool(bullets)
+        layout = prs.slide_layouts[1] if has_bullets else prs.slide_layouts[0]
+        slide = prs.slides.add_slide(layout)
+        if slide.shapes.title is not None:
+            slide.shapes.title.text = str(title)
+        if has_bullets:
+            try:
+                tf = slide.placeholders[1].text_frame
+                tf.text = str(bullets[0])
+                for b in bullets[1:]:
+                    p = tf.add_paragraph()
+                    p.text = str(b)
+            except Exception:
+                pass
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
+def build_file_from_spec(spec):
+    raw_name = str(spec.get("filename") or "").strip()
+    raw_fmt = str(spec.get("format") or "").strip().lower().lstrip(".")
+    file_ext = raw_name.rsplit(".", 1)[-1].lower() if "." in raw_name else ""
+    fmt = FILE_FORMAT_ALIASES.get(raw_fmt, raw_fmt)
+    if not fmt:
+        fmt = FILE_FORMAT_ALIASES.get(file_ext, file_ext)
+    ext = FILE_EXT_BY_FORMAT.get(fmt) or (fmt if re.fullmatch(r"[a-z0-9]{1,8}", fmt or "") else None) or FILE_EXT_BY_FORMAT.get(file_ext) or "txt"
+    if ext in FILE_FORMAT_ALIASES:
+        ext = FILE_FORMAT_ALIASES[ext]
+    ext = FILE_EXT_BY_FORMAT.get(ext, ext)
+    filename = _sanitize_filename(raw_name, ext)
+    real_ext = filename.rsplit(".", 1)[-1].lower()
+    if real_ext in ("xlsx", "xlsm"):
+        data = _build_xlsx(spec)
+    elif real_ext == "docx":
+        data = _build_docx(spec)
+    elif real_ext == "pdf":
+        data = _build_pdf(spec)
+    elif real_ext == "pptx":
+        data = _build_pptx(spec)
+    elif real_ext == "csv" and spec.get("rows"):
+        rows = spec.get("rows")
+        if rows and isinstance(rows[0], dict) and "rows" in rows[0]:
+            rows = rows[0].get("rows") or []
+        out = io.StringIO()
+        wr = csv.writer(out, delimiter=";")
+        for row in rows if isinstance(rows, list) else []:
+            wr.writerow([str(x) if not isinstance(x, (dict, list)) else json.dumps(x, ensure_ascii=False) for x in (row if isinstance(row, (list, tuple)) else [row])])
+        data = out.getvalue().encode("utf-8")
+    else:
+        content = spec.get("content")
+        if isinstance(content, (dict, list)):
+            content = json.dumps(content, ensure_ascii=False, indent=2)
+        if content is None:
+            content = ""
+        if not str(content).strip() and spec.get("lines"):
+            content = "\n".join(str(x) for x in spec.get("lines"))
+        if real_ext == "json" and isinstance(content, str):
+            try:
+                content = json.dumps(json.loads(content), ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+        data = str(content).encode("utf-8")
+    return filename, data
+
+
+def create_file_from_request(request, model):
+    messages = [
+        {"role": "system", "content": FILE_SYSTEM_PROMPT},
+        {"role": "user", "content": request},
+    ]
+    text, err = chat_completion(messages, model, 3000, 0.35)
+    if err:
+        return None, None, err
+    spec = _extract_json_object(text)
+    if not isinstance(spec, dict):
+        spec = {"filename": "vasilek-file.txt", "format": "txt", "content": (text or "").strip()}
+    if not any(spec.get(k) for k in ("content", "lines", "rows", "sheets", "slides")):
+        return None, None, "ИИ не вернул содержимое файла"
+    try:
+        filename, data = build_file_from_spec(spec)
+    except Exception as e:
+        log.warning(f"build file error: {e}")
+        return None, None, f"Не удалось собрать файл: {e}"
+    return filename, data, None
+
+
+async def handle_file_request(msg: Message, request: str):
+    chat_id = msg.chat.id
+    model = get_pref_model(chat_id)
+    await relay_publish_progress(chat_id, 10, "Разбираю запрос на файл…")
+    await msg.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+    await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
+    filename, data, err = await asyncio.to_thread(create_file_from_request, request, model)
+    stop.set()
+    try:
+        await ticker
+    except Exception:
+        pass
+    if err or not data:
+        await msg.answer(f"⚠️ {err or 'Не получилось создать файл.'}")
+        return
+    if len(data) > 49 * 1024 * 1024:
+        await msg.answer("📦 Файл получился больше 49 МБ — слишком большой для Telegram. Попробуй попросить файл покороче.")
+        return
+    await relay_publish_progress(chat_id, 82, "Собираю файл…")
+    try:
+        await msg.answer_document(BufferedInputFile(data, filename=filename), caption=f"📄 Готово: {filename}")
+    except Exception as e:
+        log.warning(f"send generated file failed: {e}")
+        await msg.answer("😔 Не удалось отправить файл, попробуй ещё раз.")
+        return
+    await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
+    DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
+    DATA.setdefault("last", {})[str(chat_id)] = {"prompt": request, "answer": f"[файл] {filename}"}
+    save_data()
+    await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}")
+    await relay_publish_text(chat_id, "assistant", f"📄 Файл «{filename}»")
+    await relay_publish_progress(chat_id, 100, "Готово!")
+
+
+def looks_like_file_request(text):
+    low = (text or "").lower().replace("ё", "е")
+    verb = r"\b(создай|сделай|сформируй|сгенерируй|собери|подготовь|оформи|выгрузи|сверстай|напиши|отправь|пришли|скинь|сделать|создать|сформировать|сгенерировать|подготовить|отправить|прислать)\b"
+    noun = r"\b(файл\w*|документ\w*|таблиц\w*|презентац\w*|сайт\w*|лендинг\w*|веб-?страниц\w*|html-?страниц\w*|pdf|docx|xlsx|pptx|csv|json|txt|md|html|xml|svg|zip|word|excel|пдф|ворд|эксель|файлом)\b"
+    if re.search(verb, low) and re.search(noun, low):
+        return True
+    if re.search(r"\b(нужен|нужна|нужно|хочу|можно|давай)\b.{0,40}\b(файл|pdf|docx|xlsx|pptx|csv|excel|word|таблиц\w*|презентац\w*|сайт\w*|лендинг\w*)\b", low):
+        return True
+    return False
+
+
+async def ask_and_reply(msg: Message, user_content, history_text, extra_system=None, max_tokens=1500, temperature=0.7):
+    chat_id = msg.chat.id
+    model = get_pref_model(chat_id)
+    await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+    await relay_publish_progress(chat_id, 15, "Думаю над ответом…")
+    stop = asyncio.Event()
+    ticker = asyncio.create_task(_progress_ticker(chat_id, 15, 80, "Думаю над ответом…", stop))
+    msgs = build_messages(chat_id, user_content, extra_system=extra_system)
+    text, err = await asyncio.to_thread(chat_completion, msgs, model, max_tokens, temperature)
+    stop.set()
+    try:
+        await ticker
+    except Exception:
+        pass
+    if err:
+        await msg.answer(err)
+        return
+    await relay_publish_progress(chat_id, 90, "Формулирую ответ…")
+    push_history(chat_id, "user", history_text)
+    push_history(chat_id, "assistant", text)
+    DATA["stats"]["messages"] = DATA["stats"].get("messages", 0) + 1
+    DATA.setdefault("last", {})[str(chat_id)] = {"prompt": history_text, "answer": text}
+    save_data(sync=False)
+    sync_data_if_due()
+    await send_answer(msg, text)
+    await relay_publish_progress(chat_id, 100, "Готово!")
+
+
+async def ask_fun(msg: Message, prompt: str):
+    await ask_and_reply(msg, prompt, prompt, max_tokens=600, temperature=0.9)
+
+
+@dp.message(Command("start"))
+async def cmd_start(msg: Message):
+    await msg.answer(
+        "👋 Привет! Я — <b>Васёк</b>, твой ИИ-приятель на GigaChat.\n\n"
+        "Что я умею:\n"
+        "• 💬 болтать на любые темы и отвечать на вопросы;\n"
+        "• 💻 писать и объяснять код;\n"
+        "• 🖼 смотреть фотографии: опишу, разберу, пошути про них;\n"
+        "• 📎 читать документы, таблицы, тексты и презентации;\n"
+        "• 📄 создавать файлы (txt, docx, xlsx, pdf, pptx и др.) и присылать их документом — /file <что сделать>;\n"
+        "• 🎭 рассказывать анекдоты, стихи, факты — загляни в меню ниже.\n\n"
+        "Команды: /help, /model, /file, /reset, /joke, /poem, /fact, /art, /coin, /dice\n"
+        "Просто напиши мне что-нибудь!",
+        parse_mode="HTML",
+        reply_markup=menu_kb,
+    )
+
+
+@dp.message(Command("help"))
+async def cmd_help(msg: Message):
+    await msg.answer(
+        "📖 <b>Мои команды</b>\n"
+        "/model — выбрать модель ИИ\n"
+        "/file &lt;что сделать&gt; — создать файл и прислать документом\n"
+        "/reset — забыть историю диалога\n"
+        "/joke — анекдот\n"
+        "/poem &lt;тема&gt; — стих на тему\n"
+        "/fact — интересный факт\n"
+        "/art &lt;описание&gt; — нарисую ASCII-артом\n"
+        "/quote — мудрая мысль\n"
+        "/compliment — комплимент\n"
+        "/coin — орёл или решка\n"
+        "/dice — бросок кубика\n\n"
+        "Можно прислать фото или любой документ — я разберусь 📎",
+        parse_mode="HTML",
+        reply_markup=menu_kb,
+    )
+
+
+@dp.message(Command("file"))
+async def cmd_file(msg: Message):
+    parts = (msg.text or "").split(maxsplit=1)
+    request = parts[1].strip() if len(parts) > 1 else ""
+    if not request:
+        await msg.answer(
+            "📄 Напиши, какой файл сделать, например:\n"
+            "<code>/file таблица расходов за месяц в xlsx</code>\n"
+            "или просто: «сделай файл со списком покупок».",
+            parse_mode="HTML",
+        )
+        return
+    if not rate_ok(msg.from_user.id):
+        await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
+        return
+    await handle_file_request(msg, request)
+
+
+@dp.message(Command("reset"))
+async def cmd_reset(msg: Message):
+    DATA.setdefault("histories", {})[str(msg.chat.id)] = []
+    DATA.setdefault("last", {}).pop(str(msg.chat.id), None)
+    save_data()
+    await msg.answer("🧹 Память очищена — начинаем разговор с чистого листа!")
+
+
+@dp.message(Command("model"))
+async def cmd_model(msg: Message):
+    cur = get_pref_model(msg.chat.id)
+    await msg.answer(f"🧠 Текущая модель: {MODELS.get(cur, cur)}\nВыбери другую:", reply_markup=model_kb())
+
+
+@dp.callback_query(F.data.startswith("model:"))
+async def cb_model(cb: CallbackQuery):
+    mid = cb.data.split(":", 1)[1]
+    if mid in MODELS:
+        DATA.setdefault("prefs", {})[str(cb.message.chat.id)] = mid
+        save_data()
+        await cb.message.edit_text(f"🧠 Модель выбрана: {MODELS[mid]}")
+    await cb.answer()
+
+
+@dp.message(Command("joke"))
+async def cmd_joke(msg: Message):
+    await ask_fun(msg, "Расскажи короткий смешной анекдот (не длиннее 500 символов).")
+
+
+@dp.message(Command("fact"))
+async def cmd_fact(msg: Message):
+    await ask_fun(msg, "Расскажи один удивительный научный или исторический факт (до 400 символов).")
+
+
+@dp.message(Command("quote"))
+async def cmd_quote(msg: Message):
+    await ask_fun(msg, "Поделись мудрой мыслью или цитатой известного человека и коротко поясни её (до 400 символов).")
+
+
+@dp.message(Command("compliment"))
+async def cmd_compliment(msg: Message):
+    name = msg.from_user.first_name or "друг"
+    await ask_fun(msg, f"Сделай искренний и тёплый комплимент человеку по имени {name} (до 300 символов).")
+
+
+@dp.message(Command("poem"))
+async def cmd_poem(msg: Message):
+    parts = (msg.text or "").split(maxsplit=1)
+    theme = parts[1].strip() if len(parts) > 1 else "настроение дня"
+    await ask_fun(msg, f"Сочини короткое (4-8 строк) смешное стихотворение на тему: {theme}.")
+
+
+@dp.message(Command("art"))
+async def cmd_art(msg: Message):
+    parts = (msg.text or "").split(maxsplit=1)
+    what = parts[1].strip() if len(parts) > 1 else "котик"
+    await ask_and_reply(
+        msg,
+        f"Нарисуй ASCII-арт (из символов, в блоке ```) на тему: {what}. Только арт и одна короткая подпись.",
+        f"[ascii-art] {what}",
+        max_tokens=600,
+        temperature=0.9,
+    )
+
+
+@dp.message(Command("coin"))
+async def cmd_coin(msg: Message):
+    import random
+    await msg.answer("🪙 " + random.choice(["Орёл!", "Решка!"]))
+
+
+@dp.message(Command("dice"))
+async def cmd_dice(msg: Message):
+    import random
+    await msg.answer("🎲 Выпало: " + str(random.randint(1, 6)))
+
+
+@dp.message(F.photo)
+async def on_photo(msg: Message):
+    if not rate_ok(msg.from_user.id):
+        await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
+        return
+    await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+    try:
+        f = await msg.bot.get_file(msg.photo[-1].file_id)
+        buf = io.BytesIO()
+        await msg.bot.download_file(f.file_path, buf)
+        data = buf.getvalue()
+    except Exception as e:
+        log.warning(f"download photo failed: {e}")
+        await msg.answer("😔 Не смог загрузить фото, попробуй ещё раз.")
+        return
+    caption = (msg.caption or "Опиши, что на этой картинке, подробно и с юмором.").strip()
+    await relay_publish_text(msg.chat.id, "user", f"[фото] {caption}")
+    if len(data) <= INLINE_IMAGE_LIMIT:
+        b64 = base64.b64encode(data).decode()
+        content = [
+            {"type": "text", "text": caption},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]
+    else:
+        file_id, err = await upload_file("photo.jpg", data)
+        if err:
+            await msg.answer(err)
+            return
+        content = [
+            {"type": "text", "text": caption},
+            {"type": "file", "file": {"file_id": file_id}},
+        ]
+    ans, err = await asyncio.to_thread(
+        chat_completion,
+        build_messages(msg.chat.id, content),
+        get_pref_model(msg.chat.id),
+        1500,
+        0.7,
+    )
+    if err:
+        await msg.answer(err)
+        return
+    DATA["stats"]["photos"] = DATA["stats"].get("photos", 0) + 1
+    push_history(msg.chat.id, "user", f"[фото] {caption}")
+    push_history(msg.chat.id, "assistant", ans)
+    DATA["last"][str(msg.chat.id)] = {"prompt": caption, "answer": ans}
+    save_data()
+    await send_answer(msg, ans)
+
+
+@dp.message(F.document)
+async def on_document(msg: Message):
+    if not rate_ok(msg.from_user.id):
+        await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
+        return
+    doc = msg.document
+    if doc.file_size and doc.file_size > MAX_FILE_BYTES:
+        await msg.answer("📦 Файл больше 18 МБ — такой я не смогу переварить.")
+        return
+    await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
+    try:
+        f = await msg.bot.get_file(doc.file_id)
+        buf = io.BytesIO()
+        await msg.bot.download_file(f.file_path, buf)
+        data = buf.getvalue()
+    except Exception as e:
+        log.warning(f"download document failed: {e}")
+        await msg.answer("😔 Не смог скачать файл, попробуй ещё раз.")
+        return
+    file_id, err = await upload_file(doc.file_name or "document.bin", data)
+    if err:
+        await msg.answer(err)
+        return
+    caption = (msg.caption or "Кратко опиши и разбери этот файл.").strip()
+    await relay_publish_text(msg.chat.id, "user", f"[файл {doc.file_name or ''}] {caption}")
+    content = [
+        {"type": "text", "text": caption},
+        {"type": "file", "file": {"file_id": file_id}},
+    ]
+    ans, err = await asyncio.to_thread(
+        chat_completion,
+        build_messages(msg.chat.id, content),
+        get_pref_model(msg.chat.id),
+        2000,
+        0.5,
+    )
+    if err:
+        await msg.answer(err)
+        return
+    DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
+    push_history(msg.chat.id, "user", f"[файл {doc.file_name or ''}] {caption}")
+    push_history(msg.chat.id, "assistant", ans)
+    DATA["last"][str(msg.chat.id)] = {"prompt": caption, "answer": ans}
+    save_data()
+    await send_answer(msg, ans)
+
+
+@dp.message(F.voice | F.audio)
+async def on_voice(msg: Message):
+    await msg.answer("🎧 Голосовые я пока не понимаю — напиши текстом или пришли файл.")
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def on_text(msg: Message):
+    t = (msg.text or "").strip()
+    low = t.lower()
+    if low in ("🎭 анекдот", "анекдот"):
+        await cmd_joke(msg)
+        return
+    if low in ("📜 стих", "стих"):
+        await cmd_poem(msg)
+        return
+    if low in ("💡 факт", "факт"):
+        await cmd_fact(msg)
+        return
+    if low in ("🧠 модель", "модель"):
+        await cmd_model(msg)
+        return
+    if low in ("🧹 сбросить память", "сбросить память"):
+        await cmd_reset(msg)
+        return
+    if low in ("❓ помощь", "помощь"):
+        await cmd_help(msg)
+        return
+    if not rate_ok(msg.from_user.id):
+        await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
+        return
+    await relay_publish_text(msg.chat.id, "user", t)
+    if looks_like_file_request(t):
+        await handle_file_request(msg, t)
+        return
+    await ask_and_reply(msg, t, t)
+
+
+async def main():
+    if not BOT_TOKEN:
+        raise SystemExit("BOT_TOKEN не задан")
+    bot = Bot(token=BOT_TOKEN)
+    try:
+        me = await bot.get_me()
+        log.info(f"Васёк запущен: @{me.username} (ИИ: {'вкл' if GIGACHAT_API_KEY else 'выкл'})")
+    except Exception as e:
+        log.warning(f"get_me failed: {e}")
+        log.info("Васёк запущен")
+    try:
+        await bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(text="Васёк", web_app=WebAppInfo(url=PAGE_URL))
+        )
+        log.info("Кнопка меню с мини-приложением установлена")
+    except Exception as e:
+        log.warning(f"set_chat_menu_button failed: {e}")
+    for base in RELAY_BASES:
+        asyncio.create_task(relay_poll_base(bot, base))
+    log.info("Релей синхронизации чата запущен")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
