@@ -45,7 +45,7 @@ GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-4-708B-A41B")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")
 DATA_FILE = Path(__file__).parent / "data.json"
-PAGE_URL = "https://ferch-ai.github.io/vasilek-ai-bot/"
+PAGE_URL = "https://ajhfk2012.github.io/vasilek-ai-bot/"
 
 # Релей для синхронизации чата мини-приложения с Telegram (ntfy, сообщения не содержат секретов;
 # подлинность запросов проверяется по подписи Telegram WebApp initData с помощью BOT_TOKEN).
