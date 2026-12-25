@@ -55,6 +55,12 @@ RELAY_OUTBOX = "vasilek_out_3c9e7b1d4f60a2c8"
 PENDING_FILE_META = {}
 PENDING_ATTACH = {}
 
+# Публикация сгенерированных HTML-страниц на GitHub Pages аккаунта мини-приложения
+PUBLISH_TOKEN = os.getenv("PUBLISH_TOKEN", "")
+PUBLISH_REPO = os.getenv("PUBLISH_REPO", "ajhfk2012/vasilek-ai-bot")
+PUBLISH_BRANCH = os.getenv("PUBLISH_BRANCH", "main")
+PUBLISH_PAGES_BASE = os.getenv("PUBLISH_PAGES_BASE", "https://ajhfk2012.github.io/vasilek-ai-bot")
+
 MODELS = {
     "GigaChat-4-708B-A41B": "🧠 Умный (GigaChat-4 708B)",
     "GigaChat-4-37B-A4B": "⚡ Быстрый (GigaChat-4 37B)",
@@ -96,6 +102,15 @@ FILE_SYSTEM_PROMPT = (
     "- Для любого другого текстового формата верни содержимое в content.\n"
     "- Содержимое должно быть полным, готовым к использованию, на русском языке (если не попросили другой).\n"
     "- Никакого текста до или после JSON."
+)
+
+HTML_AGENT_SYSTEM_PROMPT = (
+    "Ты — веб-разработчик-агент. Пользователь просит сделать сайт или HTML-страницу. "
+    "Ты создаёшь ОДИН самодостаточный HTML-файл: весь CSS внутри <style>, весь JS внутри <script>, без внешних файлов и CDN, если не попросили иное. "
+    "Верни ТОЛЬКО HTML-код без markdown-обёртки и без пояснений. "
+    "Всегда начинай с <!DOCTYPE html> и заканчивай </html>. "
+    "Дизайн должен быть современным, красивым, адаптивным, со всеми секциями и рабочими кнопками. "
+    "Если не хватает длины ответа — просто оборвись, я попрошу продолжить; не пиши 'продолжение следует'."
 )
 
 
@@ -422,7 +437,7 @@ async def relay_publish_text(uid, role, text, cid=None, ts=None):
     await _relay_post_many(RELAY_OUTBOX, payloads)
 
 
-async def relay_publish_file(uid, filename, data, caption="", mime=None):
+async def relay_publish_file(uid, filename, data, caption="", mime=None, url=None):
     if not uid or not data:
         return False
     filename = str(filename or "file.bin")
@@ -439,6 +454,8 @@ async def relay_publish_file(uid, filename, data, caption="", mime=None):
         "caption": (caption or "")[:300],
         "ts": time.time(),
     }
+    if url:
+        meta["url"] = url
     await _relay_post_many(RELAY_OUTBOX, [meta])
     ok = False
     try:
@@ -583,8 +600,15 @@ async def relay_handle_user_message(bot, chat_id, text):
             await relay_publish_text(chat_id, "assistant", msg_text)
             return
         await relay_publish_progress(chat_id, 82, "Собираю файл…")
+        page_url = None
+        if filename.lower().endswith((".html", ".htm")):
+            await relay_publish_progress(chat_id, 86, "Публикую HTML-страницу…")
+            page_url = await asyncio.to_thread(publish_html_to_site, filename, data)
+        caption = f"📄 Готово: {filename}"
+        if page_url:
+            caption += f"\n🌐 {page_url}"
         try:
-            await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=f"📄 Готово: {filename}")
+            await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=caption[:1000])
         except Exception as e:
             log.warning(f"relay send document failed: {e}")
             msg_text = "😔 Не удалось отправить файл в Telegram."
@@ -592,14 +616,18 @@ async def relay_handle_user_message(bot, chat_id, text):
             await relay_publish_text(chat_id, "assistant", msg_text)
             return
         await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
-        note = f"📄 Файл «{filename}»"
+        note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "")
         push_history(chat_id, "assistant", note)
         DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
         save_data(sync=False)
         sync_data_if_due()
-        sent = await relay_publish_file(chat_id, filename, data)
-        if not sent:
-            await relay_publish_text(chat_id, "assistant", note)
+        await relay_publish_file(chat_id, filename, data, url=page_url)
+        await relay_publish_text(chat_id, "assistant", note)
+        if page_url:
+            try:
+                await bot.send_message(chat_id, f"🌐 Страница опубликована: {page_url}")
+            except Exception:
+                pass
         await relay_publish_progress(chat_id, 100, "Готово!")
         return
     try:
@@ -1092,6 +1120,137 @@ def _build_pptx(spec):
     return buf.getvalue()
 
 
+def _strip_code_fences(text):
+    t = text or ""
+    t = re.sub(r"^\s*```[a-zA-Z0-9_-]*\s*\n?", "", t)
+    t = re.sub(r"\n?```\s*$", "", t)
+    return t
+
+
+def _extract_html_start(text):
+    t = text or ""
+    low = t.lower()
+    for marker in ("<!doctype html", "<html"):
+        idx = low.find(marker)
+        if idx != -1 and idx <= 4000:
+            return t[idx:]
+    return t
+
+
+def _html_complete(text):
+    t = (text or "").strip()
+    if not t:
+        return False
+    low = t.lower()
+    if "</html>" not in low:
+        return False
+    for tag in ("html", "head", "body", "style", "script"):
+        if low.count("<" + tag) > low.count("</" + tag):
+            return False
+    return t.rstrip().endswith(">")
+
+
+def _merge_continuation(content, addition):
+    a = (addition or "").strip("\n")
+    if not a:
+        return content
+    if not content:
+        return a
+    max_k = min(len(content), len(a), 1500)
+    for k in range(max_k, 3, -1):
+        if content[-k:] == a[:k]:
+            return content + a[k:]
+    if a.lstrip().lower().startswith(("<!doctype html", "<html")) and "<!doctype" in content.lower():
+        if _html_complete(a):
+            return a
+        idx = a.lower().find("<body")
+        if idx != -1 and "<body" in content.lower():
+            return content + "\n" + a[idx:]
+    return content + a
+
+
+def is_html_request(text):
+    low = (text or "").lower().replace("ё", "е")
+    return bool(re.search(r"(сайт|лендинг|веб-?страниц|html|хтмл|визитк|одностраничник)", low))
+
+
+def create_html_file_agent(request, model):
+    content = ""
+    last_err = None
+    for round_i in range(30):
+        if round_i == 0:
+            messages = [
+                {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+                {"role": "user", "content": request},
+            ]
+        else:
+            messages = [
+                {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+                {"role": "user", "content": request},
+                {"role": "assistant", "content": content[-6000:]},
+                {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
+            ]
+        text, err = chat_completion(messages, model, 3000, 0.35)
+        if err:
+            last_err = err
+            if round_i == 0:
+                return None, None, err
+            break
+        chunk = _strip_code_fences(text)
+        if round_i == 0:
+            content = _extract_html_start(chunk)
+        else:
+            content = _merge_continuation(content, chunk)
+        if _html_complete(content):
+            break
+    if not content.strip():
+        return None, None, last_err or "ИИ не вернул HTML-код"
+    low = content.lower()
+    if not _html_complete(content):
+        if "</body>" not in low:
+            content += "\n</body>"
+        if "</html>" not in low:
+            content += "\n</html>"
+    m = re.search(r"([\w\-]+\.html?)", request or "", re.IGNORECASE)
+    raw_name = m.group(1) if m else "index.html"
+    filename = _sanitize_filename(raw_name, "html")
+    return filename, content.encode("utf-8"), None
+
+
+def publish_html_to_site(filename, data):
+    if not PUBLISH_TOKEN:
+        log.warning("publish_html_to_site: PUBLISH_TOKEN не задан")
+        return None
+    try:
+        stem = _sanitize_filename(filename, "html").rsplit(".", 1)[0]
+        ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", stem).strip("-")[:40] or "site"
+        slug = f"{ascii_stem}-{int(time.time())}-{os.urandom(2).hex()}.html"
+        path = f"docs/generated/{slug}"
+        api = f"https://api.github.com/repos/{PUBLISH_REPO}/contents/{path}"
+        headers = {
+            "Authorization": f"Bearer {PUBLISH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "vasek-bot",
+        }
+        payload = {
+            "message": f"Publish HTML: {filename}",
+            "content": base64.b64encode(data).decode(),
+            "branch": PUBLISH_BRANCH,
+        }
+        req = urllib.request.Request(
+            api,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=30, context=TLS) as r:
+            r.read()
+        return f"{PUBLISH_PAGES_BASE.rstrip('/')}/generated/{slug}"
+    except Exception as e:
+        log.warning(f"publish html failed: {e}")
+        return None
+
+
 def build_file_from_spec(spec):
     raw_name = str(spec.get("filename") or "").strip()
     raw_fmt = str(spec.get("format") or "").strip().lower().lstrip(".")
@@ -1140,16 +1299,35 @@ def build_file_from_spec(spec):
 
 
 def create_file_from_request(request, model):
-    messages = [
-        {"role": "system", "content": FILE_SYSTEM_PROMPT},
-        {"role": "user", "content": request},
-    ]
-    text, err = chat_completion(messages, model, 3000, 0.35)
-    if err:
-        return None, None, err
-    spec = _extract_json_object(text)
+    if is_html_request(request):
+        return create_html_file_agent(request, model)
+    raw = ""
+    spec = None
+    for round_i in range(12):
+        if round_i == 0:
+            messages = [
+                {"role": "system", "content": FILE_SYSTEM_PROMPT},
+                {"role": "user", "content": request},
+            ]
+        else:
+            messages = [
+                {"role": "system", "content": FILE_SYSTEM_PROMPT},
+                {"role": "user", "content": request},
+                {"role": "assistant", "content": raw[-6000:]},
+                {"role": "user", "content": "Продолжи JSON-ответ ровно с места обрыва, не повторяя уже написанное, без markdown и пояснений. Закончи корректный JSON."},
+            ]
+        text, err = chat_completion(messages, model, 3000, 0.35)
+        if err:
+            if not raw:
+                return None, None, err
+            break
+        chunk = _strip_code_fences(text)
+        raw = chunk if round_i == 0 else _merge_continuation(raw, chunk)
+        spec = _extract_json_object(raw)
+        if isinstance(spec, dict):
+            break
     if not isinstance(spec, dict):
-        spec = {"filename": "vasilek-file.txt", "format": "txt", "content": (text or "").strip()}
+        spec = {"filename": "vasilek-file.txt", "format": "txt", "content": (raw or "").strip()}
     if not any(spec.get(k) for k in ("content", "lines", "rows", "sheets", "slides")):
         return None, None, "ИИ не вернул содержимое файла"
     try:
@@ -1177,12 +1355,20 @@ async def handle_file_request(msg: Message, request: str):
     if err or not data:
         await msg.answer(f"⚠️ {err or 'Не получилось создать файл.'}")
         return
+    is_html = filename.lower().endswith((".html", ".htm"))
     if len(data) > 49 * 1024 * 1024:
-        await msg.answer("📦 Файл получился больше 49 МБ — слишком большой для Telegram. Попробуй попросить файл покороче.")
+        await msg.answer("📦 Файл получился больше 49 МБ — слишком большой для Telegram.")
         return
     await relay_publish_progress(chat_id, 82, "Собираю файл…")
+    page_url = None
+    if is_html:
+        await relay_publish_progress(chat_id, 86, "Публикую HTML-страницу…")
+        page_url = await asyncio.to_thread(publish_html_to_site, filename, data)
+    caption = f"📄 Готово: {filename}"
+    if page_url:
+        caption += f"\n🌐 {page_url}"
     try:
-        await msg.answer_document(BufferedInputFile(data, filename=filename), caption=f"📄 Готово: {filename}")
+        await msg.answer_document(BufferedInputFile(data, filename=filename), caption=caption[:1000])
     except Exception as e:
         log.warning(f"send generated file failed: {e}")
         await msg.answer("😔 Не удалось отправить файл, попробуй ещё раз.")
@@ -1191,8 +1377,11 @@ async def handle_file_request(msg: Message, request: str):
     DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
     DATA.setdefault("last", {})[str(chat_id)] = {"prompt": request, "answer": f"[файл] {filename}"}
     save_data()
-    await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}")
-    await relay_publish_text(chat_id, "assistant", f"📄 Файл «{filename}»")
+    note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "")
+    await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}", url=page_url)
+    await relay_publish_text(chat_id, "assistant", note)
+    if page_url:
+        await msg.answer(f"🌐 Страница опубликована: {page_url}")
     await relay_publish_progress(chat_id, 100, "Готово!")
 
 
