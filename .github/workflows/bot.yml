@@ -33,3 +33,6 @@ jobs:
           GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
           GIGACHAT_MODEL: GigaChat-4-708B-A41B
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
+          PUBLISH_REPO: ajhfk2012/vasilek-ai-bot
+          PUBLISH_PAGES_BASE: https://ajhfk2012.github.io/vasilek-ai-bot
