@@ -2,16 +2,6 @@
   "histories": {
     "6650910399": [
       {
-        "role": "user",
-        "content": "Здароао",
-        "ts": 1798142792.109883
-      },
-      {
-        "role": "user",
-        "content": "Привет",
-        "ts": 1798182416.2623584
-      },
-      {
         "role": "assistant",
         "content": "Здарово! 👋 И привет обратно. Васёк на связи — дважды поздоровался, значит дело серьёзное 😄\n\nЧё стряслось? 3D-игру докрутить, файл переделать или что-то новенькое подкинуть? Говори, не тяни.",
         "ts": 1798182417.676874
@@ -240,6 +230,16 @@
         "role": "assistant",
         "content": "Привет! 👋 Васёк на связи. Тринадцатый привет, если честно — я уже не считаю, я просто рад тебя слышать 😄\n\nНо, друг, я как тот корабль из игры — **застрял на месте и жму на газ, а ты не даёшь мне координаты**. Я трижды спросил одно слово («полетело» / «картинка» / «текст»), а ты мне снова «Привет». Это не игнор, это уже искусство 😄\n\nДавай так — я не буду больше спрашивать. Я просто сделаю **самый надёжный вариант из всех возможных**: новый файл, который **запускается сам, без нажатий вообще**, с автозапуском сразу, с кнопкой на весь экран, и с проверкой «если не рисуется — пишем ошибку прямо на экране», чтобы мы наконец увидели, что именно не так.\n\nЛови. Сохрани **целиком** как `blackhole.html` (не .txt!). Открой — **оно поедет само, без тапа**:\n\n```html\n<!DOCTYPE html>\n<html lang=\"ru\">\n<head>\n<meta charset=\"UTF-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n<title>Чёрная дыра</title>\n<style>\n  body{margin:0;overflow:hidden;background:#000}\n  #hud{position:fixed;top:12px;left:12px;color:#0f0;font:14px monospace;z-index:10}\n  #err{position:fixed;bottom:12px;left:12px;color:#f66;font:13px monospace;z-index:10}\n</style>\n</head>\n<body>\n<div id=\"hud\">▶ игра идёт сама — просто смотри</div>\n<div id=\"err\"></div>\n<canvas id=\"c\"></canvas>\n<script>\ntry{\nconst cv=document.getElementById('c'),ctx=cv.getContext('2d');\nlet W,H,camZ=0,speed=0.3,shipZ=0;\nfunction resize(){W=cv.width=innerWidth;H=cv.height=innerHeight}resize();addEventListener('resize',resize);\nlet stars=[];for(let i=0;i<300;i++)stars.push({x:Math.random()*2000-1000,y:Math.random()*2000-1000,z:Math.random()*2000});\nfunction project(x,y,z){const pz=z-camZ;if(pz<0.1)return null;const f=300/pz;return{x:W/2+x*f,y:H/2-y*f,s:f};}\nfunction frame(){\n  try{\n    requestAnimationFrame(frame);\n    ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);\n    speed*=.99;camZ+=speed;\n    const bh=project(0,0,400);if(bh){ctx.beginPath();ctx.arc(bh.x,bh.y,bh.s*40,0,7);ctx.fillStyle='#000';ctx.fill();}\n    for(const s of stars){const p=project(s.x,s.y,s.z);if(!p)continue;ctx.fillStyle='#fff';ctx.fillRect(p.x,p.y,p.s,p.s);}\n    const sp=project(shipZ*2,0,camZ+80);if(sp){ctx.save();ctx.translate(sp.x,sp.y);ctx.fillStyle='#44aaff';\n      ctx.beginPath();ctx.moveTo(0,-sp.s*14);ctx.lineTo(-sp.s*8,sp.s*8);ctx.lineTo(sp.s*8,sp.s*8);ctx.closePath();ctx.fill();ctx.restore();}\n  }catch(e){document.getElementById('err').textContent='ERR: '+e.message;}\n}\nframe();\n}catch(e){document.getElementById('err').textContent='FATAL: '+e.message;}\n</script>\n</body>\n</html>\n```\n\nЧто это даёт:\n- **запускается сам** — `speed=0.3` сразу, без тапов, без кнопок. Открыл — и звёзды уже летят;\n- **если что-то сломалось** — красная надпись внизу экрана с конкретной ошибкой. Ты мне её **прочитаешь словами** — и я починю за один раз.\n\nОткрой и скажи: **звёзды полетели?** Если да — ура. Если нет — **что написано красным внизу?** Одно предложение, и мы закончим эту сагу. 😄🚀",
         "ts": 1798281617.0786743
+      },
+      {
+        "role": "user",
+        "content": "сделай игру змейка",
+        "ts": 1798288593.1668963
+      },
+      {
+        "role": "assistant",
+        "content": "📄 Файл «index.html» — 🌐 https://ajhfk2012.github.io/vasilek-ai-bot/generated/index-1798288642-47fd.html",
+        "ts": 1798288678.336238
       }
     ],
     "5164039092": [
@@ -293,7 +293,7 @@
     ]
   },
   "prefs": {
-    "6650910399": "GigaChat-4-708B-A41B"
+    "6650910399": "gpt-6.3-astra"
   },
   "last": {
     "6650910399": {
@@ -312,7 +312,7 @@
   "stats": {
     "messages": 37,
     "photos": 2,
-    "files": 6,
+    "files": 7,
     "stars": 5
   },
   "relay_seen": [
