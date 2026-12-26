@@ -1730,8 +1730,205 @@ def is_html_request(text):
     return False
 
 
+_HTML_SMOKE_JS = r'''
+'use strict';
+const fs = require('fs');
+const file = process.argv[2];
+let jsdom;
+try { jsdom = require('jsdom'); } catch (e) { console.log(JSON.stringify({ unavailable: true })); process.exit(0); }
+const { JSDOM, VirtualConsole } = jsdom;
+const html = fs.readFileSync(file, 'utf8');
+const errors = [];
+let drawCalls = 0;
+
+function makeStub() {
+  const store = {};
+  const target = function () {};
+  return new Proxy(target, {
+    get(t, p) {
+      if (p === 'then' || p === Symbol.toPrimitive || p === Symbol.toStringTag) return undefined;
+      if (p === 'toString') return () => '[stub]';
+      if (p === 'valueOf') return () => 0;
+      if (Object.prototype.hasOwnProperty.call(store, p)) return store[p];
+      const child = makeStub();
+      store[p] = child;
+      return child;
+    },
+    set(t, p, v) { store[p] = v; return true; },
+    apply() { return makeStub(); },
+    construct() { return makeStub(); },
+  });
+}
+
+function make2dCtx(canvas) {
+  const ctx = {
+    canvas,
+    fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
+    globalAlpha: 1, globalCompositeOperation: 'source-over', font: '10px sans-serif',
+    textAlign: 'start', textBaseline: 'alphabetic', shadowBlur: 0, shadowColor: 'rgba(0,0,0,0)',
+    lineDashOffset: 0, filter: 'none', imageSmoothingEnabled: true, miterLimit: 10,
+  };
+  const methods = ['save', 'restore', 'beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'arcTo', 'rect', 'roundRect',
+    'fill', 'stroke', 'clip', 'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'translate', 'rotate',
+    'scale', 'transform', 'setTransform', 'resetTransform', 'drawImage', 'putImageData', 'setLineDash', 'quadraticCurveTo',
+    'bezierCurveTo', 'ellipse'];
+  for (const m of methods) ctx[m] = function () { drawCalls++; };
+  ctx.measureText = (t) => ({ width: String(t == null ? '' : t).length * 8, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 });
+  ctx.getImageData = (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(1, (w || 1) * (h || 1) * 4)), width: w || 1, height: h || 1 });
+  ctx.createImageData = (w, h) => ({ data: new Uint8ClampedArray(Math.max(1, (w || 1) * (h || 1) * 4)), width: w || 1, height: h || 1 });
+  ctx.createLinearGradient = () => ({ addColorStop() {} });
+  ctx.createRadialGradient = () => ({ addColorStop() {} });
+  ctx.createConicGradient = () => ({ addColorStop() {} });
+  ctx.createPattern = () => ({});
+  ctx.isPointInPath = () => false;
+  ctx.isPointInStroke = () => false;
+  ctx.getTransform = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  return ctx;
+}
+
+const vc = new VirtualConsole();
+vc.on('jsdomError', (e) => {
+  const msg = (e && (e.detail && e.detail.message ? e.detail.message : e.message)) || String(e);
+  errors.push(String(msg));
+});
+
+let dom;
+try {
+  dom = new JSDOM(html, {
+    runScripts: 'dangerously',
+    pretendToBeVisual: true,
+    url: 'http://localhost/page.html',
+    virtualConsole: vc,
+    beforeParse(window) {
+      const ctxCache = new WeakMap();
+      window.HTMLCanvasElement.prototype.getContext = function (type) {
+        if (!/2d/i.test(String(type || '2d'))) return makeStub();
+        let c = ctxCache.get(this);
+        if (!c) { c = make2dCtx(this); ctxCache.set(this, c); }
+        return c;
+      };
+      window.HTMLCanvasElement.prototype.toDataURL = function () { return 'data:image/png;base64,'; };
+      window.matchMedia = window.matchMedia || function () {
+        return { matches: false, media: '', addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return false; } };
+      };
+      window.alert = function () {};
+      window.confirm = function () { return true; };
+      window.prompt = function () { return ''; };
+      window.scrollTo = window.scrollTo || function () {};
+      window.HTMLElement.prototype.requestFullscreen = function () { return Promise.resolve(); };
+      if (window.document && window.document.documentElement) {
+        window.document.documentElement.requestFullscreen = function () { return Promise.resolve(); };
+      }
+      window.document.exitFullscreen = function () { return Promise.resolve(); };
+      try { window.navigator.vibrate = function () { return true; }; } catch (e) {}
+      const StubCtor = function () { return makeStub(); };
+      window.IntersectionObserver = StubCtor;
+      window.ResizeObserver = StubCtor;
+      window.AudioContext = StubCtor;
+      window.webkitAudioContext = StubCtor;
+      window.fetch = function () {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve('') });
+      };
+      try {
+        if (window.HTMLMediaElement) {
+          window.HTMLMediaElement.prototype.play = () => Promise.resolve();
+          window.HTMLMediaElement.prototype.pause = () => {};
+        }
+      } catch (e) {}
+      window.addEventListener('error', (e) => {
+        errors.push(String((e && (e.message || (e.error && e.error.message))) || e));
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        errors.push('Promise rejection: ' + String((e && e.reason && (e.reason.message || e.reason)) || e));
+      });
+    },
+  });
+} catch (e) {
+  console.log(JSON.stringify({ ok: false, errors: ['init: ' + ((e && e.message) || e)], drawCalls }));
+  process.exit(0);
+}
+
+const window = dom.window;
+const document = window.document;
+
+function findStart() {
+  const els = Array.from(document.querySelectorAll('button, a, [role="button"], [data-start], .btn'));
+  const textRe = /(играть|начать|старт|поехали|вперёд|вперед|play|start|tap|тапни|запуск)/i;
+  let el = els.find((e) => textRe.test((e.textContent || '').trim())) ||
+           els.find((e) => /(start|play|играть|начать)/i.test((e.id || '') + ' ' + (e.getAttribute('data-action') || '')));
+  if (!el) {
+    const c = document.querySelector('canvas');
+    if (c) el = c;
+  }
+  return el;
+}
+
+setTimeout(() => {
+  try {
+    const startEl = findStart();
+    if (startEl) {
+      try { startEl.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (e) {}
+      try { startEl.dispatchEvent(new window.Event('pointerdown', { bubbles: true, cancelable: true })); } catch (e) {}
+      try { startEl.click(); } catch (e) { errors.push('click: ' + ((e && e.message) || e)); }
+    }
+  } catch (e) { errors.push('start click: ' + ((e && e.message) || e)); }
+  setTimeout(() => {
+    const uniq = [...new Set(errors)];
+    const hasCanvas = !!document.querySelector('canvas');
+    const result = { ok: uniq.length === 0, errors: uniq.slice(0, 5), drawCalls, hasCanvas };
+    if (uniq.length === 0 && hasCanvas && drawCalls === 0) {
+      result.ok = false;
+      result.errors = ['после запуска игры канвас ничего не рисует (0 обращений к отрисовке)'];
+    }
+    console.log(JSON.stringify(result));
+    try { window.close(); } catch (e) {}
+    setTimeout(() => process.exit(0), 20);
+  }, 450);
+}, 120);
+'''
+
+
+def _html_runtime_check(content):
+    """Открывает страницу в jsdom (Node), нажимает «Играть» и ловит ошибки выполнения."""
+    node = shutil.which("node")
+    if not node:
+        return []
+    tmp_html = tmp_js = None
+    try:
+        fd, tmp_html = tempfile.mkstemp(suffix=".html")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        fd2, tmp_js = tempfile.mkstemp(suffix=".cjs")
+        with os.fdopen(fd2, "w", encoding="utf-8") as f:
+            f.write(_HTML_SMOKE_JS)
+        env = dict(os.environ)
+        nm = str(Path(__file__).resolve().parent / "node_modules")
+        env["NODE_PATH"] = nm + (os.pathsep + env["NODE_PATH"] if env.get("NODE_PATH") else "")
+        res = subprocess.run([node, tmp_js, tmp_html], capture_output=True, text=True, timeout=45, env=env)
+        out = (res.stdout or "").strip()
+        if not out:
+            return []
+        data = json.loads(out.splitlines()[-1])
+        if data.get("unavailable"):
+            return []
+        if data.get("ok"):
+            return []
+        errs = data.get("errors") or ["неизвестная ошибка"]
+        return ["ошибка при запуске страницы: " + "; ".join(str(e).strip()[:220] for e in errs[:3])]
+    except Exception as e:
+        log.info(f"html runtime check skipped: {e}")
+        return []
+    finally:
+        for p in (tmp_html, tmp_js):
+            if p:
+                try:
+                    os.unlink(p)
+                except Exception:
+                    pass
+
+
 def _html_checks(content):
-    """Статическая проверка HTML/JS: ссылки на несуществующие id и синтаксис JS."""
+    """Проверка HTML/JS: ссылки на id, синтаксис и запуск в jsdom с нажатием «Играть»."""
     issues = []
     low = (content or "").lower()
     if "<html" not in low:
@@ -1772,6 +1969,8 @@ def _html_checks(content):
                         os.unlink(tmp)
                     except Exception:
                         pass
+    if not issues:
+        issues.extend(_html_runtime_check(content))
     return issues
 
 
