@@ -4,7 +4,7 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,9 +18,11 @@ jobs:
           BOT_TOKEN: "123456:probe"
         run: |
           python - <<'PY'
-          import os, ssl, json, time, urllib.request
+          import os, ssl, json, time, urllib.request, urllib.error
           import bot
 
+          BASE = os.getenv("ARENA_BASE_URL", "https://api.arena.ai/v1").rstrip("/")
+          KEY = os.getenv("ARENA_API_KEY", "")
           CTX = ssl._create_unverified_context()
           DIAG = "https://ntfy.adminforge.de/vasilek_diag_7c2e5a9f4b1d6e30"
           res = []
@@ -33,40 +35,72 @@ jobs:
               except Exception:
                   pass
 
-          def run(tag, messages, model, max_tokens=4096, temp=0.35):
+          def esc(s):
+              return s.replace("<", "\\u003c").replace(">", "\\u003e")
+
+          def post_body(tag, body_str, model):
               t0 = time.time()
+              rq = urllib.request.Request(BASE + "/chat/completions", data=body_str.encode("utf-8"), method="POST", headers={
+                  "Authorization": f"Bearer {KEY}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "vasilek-bot"})
+              code = -1
+              raw = ""
               try:
-                  txt, err = bot.arena_request({"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temp}, timeout=120)
+                  with urllib.request.urlopen(rq, timeout=120, context=CTX) as r:
+                      raw = r.read().decode("utf-8", "replace")
+                      code = r.status
+              except urllib.error.HTTPError as e:
+                  try:
+                      raw = e.read().decode("utf-8", "replace")
+                  except Exception:
+                      raw = ""
+                  code = e.code
               except Exception as e:
-                  txt, err = None, repr(e)
-              res.append({
-                  "tag": tag, "model": model, "ok": bool(txt),
-                  "err": (str(err)[:140] if err else None),
-                  "ms": int((time.time() - t0) * 1000),
-                  "len": len(txt or ""),
-                  "in_bytes": len(json.dumps(messages, ensure_ascii=False).encode("utf-8")),
-              })
+                  raw = repr(e)
+                  code = -1
+              low = raw[:3000].lower()
+              cf = ("just a moment" in low) or ("attention required" in low) or ("challenges.cloudflare.com" in low) or ("cf-chl" in low)
+              ok = False
+              try:
+                  j = json.loads(raw)
+                  ok = bool(((j.get("choices") or [{}])[0].get("message") or {}).get("content"))
+              except Exception:
+                  ok = False
+              res.append({"tag": tag, "model": model, "code": code, "cf": cf, "ok": ok, "ms": int((time.time() - t0) * 1000), "bytes": len(body_str.encode("utf-8"))})
               diag()
 
-          try:
-              ok = bot.setup_arena_models()
-          except Exception:
-              ok = False
-          res.append({"tag": "setup", "ok": bool(ok), "models": len(bot.ARENA_MODELS), "default": bot.ARENA_DEFAULT_MODEL})
-          diag()
+          def payload(model, messages, max_tokens=4096, temperature=0.35):
+              return {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
 
           msgs_html = [{"role": "system", "content": bot.HTML_AGENT_SYSTEM_PROMPT}, {"role": "user", "content": "сделай игру змейка"}]
-          msgs_file = [{"role": "system", "content": bot.FILE_SYSTEM_PROMPT}, {"role": "user", "content": "сделай файл со списком покупок в txt"}]
+          msgs_code = [
+              {"role": "system", "content": bot.HTML_AGENT_SYSTEM_PROMPT},
+              {"role": "user", "content": "сделай игру змейка"},
+              {"role": "assistant", "content": "<!DOCTYPE html>\n<html><head><style>body{background:#111;}</style></head><body><canvas id='c'></canvas><script>function loop(){ctx.clearRect(0,0,10,10);}loop();</script></body></html>"},
+              {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался."},
+          ]
+          stripped = bot.HTML_AGENT_SYSTEM_PROMPT.replace("<", " ").replace(">", " ")
+          msgs_stripped = [{"role": "system", "content": stripped}, {"role": "user", "content": "сделай игру змейка"}]
+          msgs_short = [{"role": "system", "content": "Ты опытный фронтенд-разработчик. Верни только один HTML-файл с игрой «змейка»: canvas, управление стрелками и кнопками, счёт и рекорд."}, {"role": "user", "content": "сделай игру змейка"}]
 
-          run("html claude-opus-5-6", msgs_html, "claude-opus-5-6")
-          time.sleep(8)
-          run("file minimax-m3", msgs_file, "minimax-m3", 3000, 0.35)
-          time.sleep(8)
-          run("html random", msgs_html, bot.arena_pick_random_model())
-          time.sleep(8)
-          run("html claude-opus-5-6 again", msgs_html, "claude-opus-5-6")
-          time.sleep(8)
-          run("ping claude-opus-5-6", [{"role": "user", "content": "Ответь одним словом: работает"}], "claude-opus-5-6", 30, 0)
+          def step(tag, model, msgs, escape=False, max_tokens=4096):
+              body = json.dumps(payload(model, msgs, max_tokens), ensure_ascii=False)
+              if escape:
+                  body = esc(body)
+              post_body(tag, body, model)
+
+          step("A plain html prompt", "claude-opus-5-6", msgs_html)
+          time.sleep(6)
+          step("B escaped < > html prompt", "claude-opus-5-6", msgs_html, escape=True)
+          time.sleep(6)
+          step("C plain stripped prompt (no tags)", "claude-opus-5-6", msgs_stripped)
+          time.sleep(6)
+          step("D plain short prompt", "claude-opus-5-6", msgs_short)
+          time.sleep(6)
+          step("E plain html code in dialog", "claude-opus-5-6", msgs_code)
+          time.sleep(6)
+          step("F escaped html code in dialog", "claude-opus-5-6", msgs_code, escape=True)
+          time.sleep(6)
+          step("G escaped ping", "claude-opus-5-6", [{"role": "user", "content": "Ответь одним словом: работает"}], escape=True, max_tokens=30)
           diag()
           print(json.dumps(res, ensure_ascii=False, indent=1))
           PY
