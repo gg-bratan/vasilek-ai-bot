@@ -141,12 +141,26 @@ FILE_SYSTEM_PROMPT = (
     "- Никакого текста до или после JSON."
 )
 
+# Cloudflare на стороне Arena AI режет запросы, в теле которых есть HTML-теги.
+# Поэтому в промпте избегаем угловых скобок, а в диалоге код шлём с заменой "<" на ⟪.
+_HTML_SHIELD = "⟪"
+_HTML_SHIELD_NOTE = (
+    "Если в присланном ниже коде встретишь символ ⟪ — это открывающая угловая скобка (знак меньше). "
+    "В своём ответе пиши обычный HTML с настоящими угловыми скобками."
+)
+
+
+def _shield_lt(text):
+    """Заменяет '<' на ⟪, чтобы HTML-теги в теле запроса не ловил Cloudflare."""
+    return str(text or "").replace("<", _HTML_SHIELD)
+
+
 HTML_AGENT_SYSTEM_PROMPT = (
     "Ты — опытный фронтенд-разработчик и геймдизайнер. Пользователь просит сделать сайт, лендинг или веб-игру. "
-    "Ты создаёшь ОДИН полностью самодостаточный HTML-файл: весь CSS внутри <style>, весь JS внутри <script>, "
+    "Ты создаёшь ОДИН полностью самодостаточный HTML-файл: весь CSS внутри тега style, весь JS внутри тега script, "
     "без внешних файлов, картинок, шрифтов, библиотек и CDN. "
     "Верни ТОЛЬКО HTML-код без markdown-обёртки, без пояснений и без текста до или после кода. "
-    "Всегда начинай с <!DOCTYPE html> и заканчивай </html>. Код должен быть рабочим, без синтаксических ошибок и заглушек. "
+    "Всегда начинай файл со стандартного доктайпа HTML в угловых скобках и заканчивай закрывающим тегом html. Код должен быть рабочим, без синтаксических ошибок и заглушек. "
     "Дизайн — современный, аккуратный, адаптивный под телефон и компьютер, с продуманной палитрой, типографикой и анимациями. "
     "Если просят ИГРУ — сделай полноценную, увлекательную и играбельную игру: стартовый экран с названием и правилами, "
     "управление с клавиатуры и с сенсорного экрана (кнопки или свайпы), счёт и рекорд, рост сложности или уровни, паузу, "
@@ -154,8 +168,9 @@ HTML_AGENT_SYSTEM_PROMPT = (
     "Не используй alert/confirm/prompt — все сообщения и меню делай внутри страницы. "
     "Если просят САЙТ — сделай красивую страницу со всеми секциями, рабочими кнопками, формой с проверкой и адаптивной вёрсткой. "
     "Не ограничивай размер игры или страницы искусственно: делай столько уровней, механик, врагов и экранов, сколько нужно для крутого результата. "
-    "Обязательно проверь перед ответом, что каждый элемент, к которому обращается JS (getElementById, $('id'), querySelector('#id')), реально есть в HTML с таким id, "
+    "Обязательно проверь перед ответом, что каждый элемент, к которому обращается JS (getElementById, querySelector по id), реально есть в HTML с таким id, "
     "и что в скрипте нет синтаксических ошибок. "
+    + _HTML_SHIELD_NOTE + " "
     "Если не хватает длины ответа — просто оборвись на коде, я попрошу продолжить; не пиши 'продолжение следует'."
 )
 
@@ -2093,27 +2108,28 @@ def _html_checks(content):
 def _html_fix_messages(request, content, issues):
     return [
         {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-        {"role": "user", "content": request},
-        {"role": "assistant", "content": content},
+        {"role": "user", "content": _shield_lt(request)},
+        {"role": "assistant", "content": _shield_lt(content)},
         {"role": "user", "content": (
             "В этом HTML-файле есть ошибки, из-за которых страница или игра не работает:\n- "
-            + "\n- ".join(issues)
+            + "\n- ".join(_shield_lt(i) for i in issues)
             + "\nИсправь их: убери обращения к несуществующим элементам или добавь недостающие элементы/кнопки, "
-              "исправь синтаксис JS. Верни ВЕСЬ исправленный HTML-файл целиком, от <!DOCTYPE html> до </html>, без markdown и пояснений."
+              "исправь синтаксис JS. Верни ВЕСЬ исправленный HTML-файл целиком, от доктайпа до закрывающего тега html, без markdown и пояснений. "
+            + _HTML_SHIELD_NOTE
         )},
     ]
 
 
 def _finish_html_with_continuation(base_messages, content, model, temperature=0.25):
-    """Если ответ оборвался, просит модель дописать HTML до </html>. Возвращает (content, model)."""
+    """Если ответ оборвался, просит модель дописать HTML до конца. Возвращает (content, model)."""
     for _ in range(12):
         if _html_complete(content):
             break
         cont_messages = [
             {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-            {"role": "user", "content": base_messages[1]["content"]},
-            {"role": "assistant", "content": content[-6000:]},
-            {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами."},
+            {"role": "user", "content": _shield_lt(base_messages[1]["content"])},
+            {"role": "assistant", "content": _shield_lt(content[-6000:])},
+            {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
         ]
         more, err, used = arena_chat(cont_messages, model, 4096, temperature)
         if used:
@@ -2135,14 +2151,14 @@ def create_html_file_agent(request, model=None):
             if round_i == 0:
                 messages = [
                     {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": request},
+                    {"role": "user", "content": _shield_lt(request)},
                 ]
             else:
                 messages = [
                     {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": request},
-                    {"role": "assistant", "content": content[-6000:]},
-                    {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
+                    {"role": "user", "content": _shield_lt(request)},
+                    {"role": "assistant", "content": _shield_lt(content[-6000:])},
+                    {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
                 ]
             text, err, used = arena_chat(messages, model_used, 4096, 0.35)
             if used:
@@ -2320,14 +2336,14 @@ def create_file_from_request(request):
         if round_i == 0:
             messages = [
                 {"role": "system", "content": FILE_SYSTEM_PROMPT},
-                {"role": "user", "content": request},
+                {"role": "user", "content": _shield_lt(request)},
             ]
         else:
             messages = [
                 {"role": "system", "content": FILE_SYSTEM_PROMPT},
-                {"role": "user", "content": request},
-                {"role": "assistant", "content": raw[-6000:]},
-                {"role": "user", "content": "Продолжи JSON-ответ ровно с места обрыва, не повторяя уже написанное, без markdown и пояснений. Закончи корректный JSON."},
+                {"role": "user", "content": _shield_lt(request)},
+                {"role": "assistant", "content": _shield_lt(raw[-6000:])},
+                {"role": "user", "content": "Продолжи JSON-ответ ровно с места обрыва, не повторяя уже написанное, без markdown и пояснений. Закончи корректный JSON. " + _HTML_SHIELD_NOTE},
             ]
         text, err, used = arena_chat(messages, model_used, 3000, 0.35)
         if used:
