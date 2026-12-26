@@ -32,6 +32,8 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           GIGACHAT_API_KEY: ${{ secrets.GIGACHAT_API_KEY }}
           GIGACHAT_MODEL: GigaChat-4-708B-A41B
+          ARENA_API_KEY: ${{ secrets.ARENA_API_KEY }}
+          ARENA_BASE_URL: https://api.arena.ai/v1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
           PUBLISH_REPO: ajhfk2012/vasilek-ai-bot
