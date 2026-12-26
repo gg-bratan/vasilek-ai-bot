@@ -313,7 +313,7 @@
     "messages": 34,
     "photos": 2,
     "files": 5,
-    "stars": 1
+    "stars": 2
   },
   "relay_seen": [
     "hmy1stqsvi6fmqqf",
@@ -407,7 +407,11 @@
     "smy45wemsauuzhvz",
     "hmy45y78wzgiq7l4",
     "speedtest1798274293522",
-    "hmy4a7vvzcokrd9c"
+    "hmy4a7vvzcokrd9c",
+    "smy4a8ixcyecuzdf",
+    "hmy4a911nhmr6ow3",
+    "smy4a9cbg6lyfakq",
+    "cmy4acoptzsfiyyn"
   ],
   "stars_refunded": [
     {
@@ -423,6 +427,13 @@
       "charge_id": "stxP7WBRQy1sY8suLmm6CgFzau2WGiOi_HlI_wsQQTPOgnmGiVXHbCle2T9eac60NPEQk26SpNInElCCOQPSqTR8kJiBAhGhP1PagzzHh5xCNlut6kPMLGKAa_mERva1kQ5",
       "ts": 1798273709.6706285,
       "source": "instant"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 1,
+      "charge_id": "stxjEuMCWqdOWtTl4epeMbOZZNG5HndVTeauVTZKqbftHCQ-_G6Msfy1Me9laOOmmVrLX3B8ZopBvy2LgatPOMRtgnjZ9qQ350dNFJylMnY24vHcypZJ8MzF-7KYDjtY6-0",
+      "ts": 1798281314.295688,
+      "source": "instant"
     }
   ],
   "stars_payments": [
@@ -431,6 +442,13 @@
       "amount": 1,
       "charge_id": "stxP7WBRQy1sY8suLmm6CgFzau2WGiOi_HlI_wsQQTPOgnmGiVXHbCle2T9eac60NPEQk26SpNInElCCOQPSqTR8kJiBAhGhP1PagzzHh5xCNlut6kPMLGKAa_mERva1kQ5",
       "date": 1798273709.0175729,
+      "username": "Fifnid"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 1,
+      "charge_id": "stxjEuMCWqdOWtTl4epeMbOZZNG5HndVTeauVTZKqbftHCQ-_G6Msfy1Me9laOOmmVrLX3B8ZopBvy2LgatPOMRtgnjZ9qQ350dNFJylMnY24vHcypZJ8MzF-7KYDjtY6-0",
+      "date": 1798281313.8545723,
       "username": "Fifnid"
     }
   ]
