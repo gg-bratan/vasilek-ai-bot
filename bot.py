@@ -86,6 +86,7 @@ INLINE_IMAGE_LIMIT = 6 * 1024 * 1024
 
 TLS = ssl._create_unverified_context()
 _last_sync_ts = 0.0
+_sync_in_progress = False
 
 SYSTEM_PROMPT = (
     "Ты — Васёк, дружелюбный и остроумный ИИ-помощник в Telegram. "
@@ -195,13 +196,32 @@ def save_data(sync=True):
         _last_sync_ts = time.time()
 
 
+def _github_sync_data_bg():
+    global _sync_in_progress, _last_sync_ts
+    try:
+        if github_save_file("data.json", DATA_FILE.read_bytes(), "Update Vasilek data"):
+            _last_sync_ts = time.time()
+    except Exception as e:
+        log.warning(f"data sync failed: {e}")
+    finally:
+        _sync_in_progress = False
+
+
 def sync_data_if_due(interval=180):
+    """Синхронизация data.json в GitHub идёт в фоне и не тормозит ответы и счета."""
     global _last_sync_ts
     if not GITHUB_TOKEN or not GITHUB_REPOSITORY:
         return
-    if time.time() - _last_sync_ts >= interval:
-        if github_save_file("data.json", DATA_FILE.read_bytes(), "Update Vasilek data"):
-            _last_sync_ts = time.time()
+    if _sync_in_progress:
+        return
+    now = time.time()
+    if now - _last_sync_ts < interval:
+        return
+    _last_sync_ts = now
+    try:
+        _spawn_bg(asyncio.to_thread(_github_sync_data_bg))
+    except Exception:
+        pass
 
 
 DATA = load_data()
@@ -917,8 +937,15 @@ async def relay_handle_payload(bot, payload):
         await relay_send_history(uid, payload.get("since_ts") or 0)
         return
     if kind == "support_invoice":
-        save_data(sync=False)
-        sync_data_if_due()
+        try:
+            req_ts = float(payload.get("ts") or 0)
+        except Exception:
+            req_ts = 0
+        if req_ts and req_ts < 1e12:
+            req_ts *= 1000.0
+        if req_ts and (time.time() * 1000 - req_ts) > 180000:
+            log.info(f"support_invoice: старый запрос проигнорирован uid={uid}")
+            return
         await relay_handle_support_invoice(bot, uid, payload)
         return
     if kind == "file_meta":
@@ -1062,47 +1089,70 @@ async def relay_poll_forever(bot, base):
         await asyncio.sleep(3)
 
 
+async def _relay_handle_payload_safe(bot, payload):
+    try:
+        await relay_handle_payload(bot, payload)
+    except Exception as e:
+        log.warning(f"relay handle error: {e!r}", exc_info=True)
+
+
+async def _relay_handle_event(bot, ev):
+    if ev.get("attachment"):
+        try:
+            _spawn_bg(relay_handle_incoming_attachment(bot, ev))
+        except Exception as e:
+            log.warning(f"relay attachment error: {e}")
+        return
+    try:
+        payload = json.loads(ev.get("message") or "")
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    kind = payload.get("type") or "msg"
+    # Счёт и историю обрабатываем сразу, а долгие ответы ИИ и файлы — в фоне,
+    # чтобы генерация не задерживала счёт и синхронизацию остальных сообщений.
+    if kind in ("history", "support_invoice"):
+        await _relay_handle_payload_safe(bot, payload)
+    else:
+        _spawn_bg(_relay_handle_payload_safe(bot, payload))
+
+
 async def relay_poll_base(bot, base):
+    """Потоковое чтение входящих событий ntfy: доставка мгновенная, без опроса раз в 2 секунды."""
     cursor = None
     connector = aiohttp.TCPConnector(ssl=False)
-    timeout = aiohttp.ClientTimeout(total=30)
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=90)
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         while True:
             try:
                 since = cursor or "12h"
-                url = f"{base}/{RELAY_INBOX}/json?poll=1&since={since}"
+                url = f"{base}/{RELAY_INBOX}/json?since={since}"
                 async with session.get(url) as r:
-                    text = await r.text()
-                for line in text.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except Exception:
-                        continue
-                    if ev.get("event") != "message":
-                        continue
-                    if ev.get("id"):
-                        cursor = ev.get("id")
-                    if ev.get("attachment"):
+                    if r.status >= 400:
+                        raise RuntimeError(f"HTTP {r.status}")
+                    while True:
+                        raw = await r.content.readline()
+                        if not raw:
+                            break
+                        line = raw.decode("utf-8", "replace").strip()
+                        if not line:
+                            continue
                         try:
-                            _spawn_bg(relay_handle_incoming_attachment(bot, ev))
-                        except Exception as e:
-                            log.warning(f"relay attachment error: {e}")
-                        continue
-                    try:
-                        payload = json.loads(ev.get("message") or "")
-                    except Exception:
-                        continue
-                    try:
-                        await relay_handle_payload(bot, payload)
-                    except Exception as e:
-                        log.warning(f"relay handle error: {e!r}", exc_info=True)
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        if ev.get("event") != "message":
+                            continue
+                        if ev.get("id"):
+                            cursor = ev.get("id")
+                        await _relay_handle_event(bot, ev)
+                        await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                log.warning(f"relay poll {base}: {e}")
-                await asyncio.sleep(5)
-            await asyncio.sleep(2)
+                log.warning(f"relay stream {base}: {e!r}")
+                await asyncio.sleep(2)
 
 
 FILE_FORMAT_ALIASES = {
