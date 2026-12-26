@@ -1920,6 +1920,9 @@ function make2dCtx(canvas) {
 const vc = new VirtualConsole();
 vc.on('jsdomError', (e) => {
   const msg = (e && (e.detail && e.detail.message ? e.detail.message : e.message)) || String(e);
+  // jsdom не умеет современный CSS и ругается на него — это не ошибка страницы.
+  if (/Could not parse CSS stylesheet/i.test(msg)) return;
+  if (/^Not implemented:/i.test(msg)) return;
   errors.push(String(msg));
 });
 
