@@ -15,6 +15,16 @@
         "role": "user",
         "content": "сделай игру змейка",
         "ts": 1798292221.387328
+      },
+      {
+        "role": "user",
+        "content": "сделай файл со списком покупок в txt",
+        "ts": 1798292590.1375282
+      },
+      {
+        "role": "assistant",
+        "content": "📄 Файл «shopping_list.txt»\n🤖 Модель: minimax-m3 (Arena AI)",
+        "ts": 1798292597.0070083
       }
     ]
   },
@@ -23,7 +33,7 @@
   "stats": {
     "messages": 0,
     "photos": 0,
-    "files": 0
+    "files": 1
   },
   "relay_seen": [
     "hmy44rpai2aaxafd",
@@ -71,7 +81,8 @@
     "chattest1798290623066",
     "game1798290640454",
     "filestest1798291144647",
-    "filetest1798292590359"
+    "filetest1798292590359",
+    "gametest1798292604758"
   ],
   "stars_refunded": []
 }
