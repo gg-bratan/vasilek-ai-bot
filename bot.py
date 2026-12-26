@@ -15,6 +15,9 @@ import urllib.error
 import mimetypes
 import csv
 import glob
+import shutil
+import subprocess
+import tempfile
 from urllib.parse import parse_qsl
 from collections import defaultdict, deque
 from pathlib import Path
@@ -144,6 +147,8 @@ HTML_AGENT_SYSTEM_PROMPT = (
     "Не используй alert/confirm/prompt — все сообщения и меню делай внутри страницы. "
     "Если просят САЙТ — сделай красивую страницу со всеми секциями, рабочими кнопками, формой с проверкой и адаптивной вёрсткой. "
     "Пиши компактно, но полностью: весь код должен уместиться в ответ. "
+    "Обязательно проверь перед ответом, что каждый элемент, к которому обращается JS (getElementById, $('id'), querySelector('#id')), реально есть в HTML с таким id, "
+    "и что в скрипте нет синтаксических ошибок. "
     "Если не хватает длины ответа — просто оборвись на коде, я попрошу продолжить; не пиши 'продолжение следует'."
 )
 
@@ -292,7 +297,10 @@ def gigachat_request(payload, timeout=120):
             with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
                 data = json.loads(r.read().decode("utf-8"))
             msg = data["choices"][0]["message"]
-            return (msg.get("content") or "").strip(), None
+            content = (msg.get("content") or "").strip()
+            if not content:
+                return None, "⚠️ Модель вернула пустой ответ. Попробуй ещё раз."
+            return content, None
         except urllib.error.HTTPError as e:
             body = ""
             try:
@@ -451,7 +459,11 @@ def arena_request(payload, timeout=180):
                 content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
             content = str(content or "").strip()
             if not content:
-                return None, "⚠️ Модель вернула пустой ответ. Попробуй ещё раз."
+                fr = ""
+                if choices:
+                    fr = str(choices[0].get("finish_reason") or "")
+                log.warning(f"Arena empty content: model={payload.get('model')} finish_reason={fr}")
+                return None, f"⚠️ Модель {payload.get('model')} вернула пустой ответ" + (f" (finish_reason={fr})" if fr else "") + "."
             return content, None
         except urllib.error.HTTPError as e:
             body = ""
@@ -495,15 +507,16 @@ def _has_giga_file_part(messages):
 def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
     # Документы из файлового хранилища GigaChat (часть type="file") обрабатывает только GigaChat;
     # весь остальной текст, картинки, HTML и игры — через Arena AI.
+    # Если выбранная модель не отвечает (пустой ответ/ошибка), пробуем основную модель Arena, затем GigaChat.
+    errors = []
     if ARENA_API_KEY and not _has_giga_file_part(messages):
-        arena_model = None
+        arena_candidates = []
         if model and model not in GIGA_MODELS:
-            arena_model = model
-        elif ARENA_DEFAULT_MODEL:
-            arena_model = ARENA_DEFAULT_MODEL
-        elif ARENA_MODEL:
-            arena_model = ARENA_MODEL
-        if arena_model:
+            arena_candidates.append(model)
+        for cand in (ARENA_DEFAULT_MODEL, ARENA_MODEL):
+            if cand and cand not in arena_candidates:
+                arena_candidates.append(cand)
+        for arena_model in arena_candidates:
             payload = {
                 "model": arena_model,
                 "messages": messages,
@@ -512,18 +525,28 @@ def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
             }
             text, err = arena_request(payload)
             if text and not err:
+                if model and arena_model != model:
+                    log.info(f"Arena: модель {model} не ответила, использована {arena_model}")
                 return text, None
             log.warning(f"Arena failed ({arena_model}): {err}")
-            if not GIGACHAT_API_KEY:
-                return None, err or "⚠️ Не удалось получить ответ от Arena AI."
-    giga_model = model if model in GIGA_MODELS else GIGA_DEFAULT_MODEL
-    payload = {
-        "model": giga_model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": temperature,
-    }
-    return gigachat_request(payload)
+            if err:
+                errors.append(err)
+    if GIGACHAT_API_KEY:
+        giga_model = model if model in GIGA_MODELS else GIGA_DEFAULT_MODEL
+        payload = {
+            "model": giga_model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        text, err = gigachat_request(payload)
+        if text and not err:
+            return text, None
+        if err:
+            errors.append(err)
+    if errors:
+        return None, errors[0]
+    return None, "⚠️ ИИ не настроен (нет ARENA_API_KEY / GIGACHAT_API_KEY)."
 
 
 async def upload_file(filename, content, purpose="general", timeout=120):
@@ -1707,34 +1730,119 @@ def is_html_request(text):
     return False
 
 
+def _html_checks(content):
+    """Статическая проверка HTML/JS: ссылки на несуществующие id и синтаксис JS."""
+    issues = []
+    low = (content or "").lower()
+    if "<html" not in low:
+        issues.append("нет тега <html>")
+    if "</html>" not in low:
+        issues.append("нет закрывающего тега </html>")
+    ids = set(re.findall(r'\bid\s*=\s*["\']([^"\']+)["\']', content, flags=re.I))
+    refs = set()
+    for pat in (
+        r'getElementById\s*\(\s*["\']([^"\']+)["\']\s*\)',
+        r'\$\s*\(\s*["\']([A-Za-z][\w\-]*)["\']\s*\)',
+        r'querySelector(?:All)?\s*\(\s*["\']#([A-Za-z][\w\-]*)["\']\s*\)',
+    ):
+        for m in re.findall(pat, content):
+            refs.add(m)
+    missing = sorted(r for r in refs if r not in ids)
+    if missing:
+        issues.append("в JS используются несуществующие id: " + ", ".join(missing[:12]))
+    scripts = re.findall(r"<script[^>]*>(.*?)</script>", content, flags=re.S | re.I)
+    js = "\n;\n".join(s for s in scripts if s.strip())
+    if js.strip():
+        node = shutil.which("node")
+        if node:
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(suffix=".js")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(js)
+                res = subprocess.run([node, "--check", tmp], capture_output=True, text=True, timeout=20)
+                if res.returncode != 0:
+                    lines = (res.stderr or "").strip().splitlines()
+                    issues.append("ошибка синтаксиса JS: " + (lines[-1][:200] if lines else "node --check failed"))
+            except Exception:
+                pass
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except Exception:
+                        pass
+    return issues
+
+
+def _html_fix_messages(request, content, issues):
+    return [
+        {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+        {"role": "user", "content": request},
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": (
+            "В этом HTML-файле есть ошибки, из-за которых страница или игра не работает:\n- "
+            + "\n- ".join(issues)
+            + "\nИсправь их: убери обращения к несуществующим элементам или добавь недостающие элементы/кнопки, "
+              "исправь синтаксис JS. Верни ВЕСЬ исправленный HTML-файл целиком, от <!DOCTYPE html> до </html>, без markdown и пояснений."
+        )},
+    ]
+
+
+def _finish_html_with_continuation(base_messages, content, model, temperature=0.25):
+    """Если ответ оборвался, просит модель дописать HTML до </html>."""
+    for _ in range(8):
+        if _html_complete(content):
+            break
+        cont_messages = [
+            {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": base_messages[1]["content"]},
+            {"role": "assistant", "content": content[-6000:]},
+            {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами."},
+        ]
+        more, err = chat_completion(cont_messages, model, 4096, temperature)
+        if err or not (more or "").strip():
+            break
+        content = _merge_continuation(content, _strip_code_fences(more))
+    return content
+
+
 def create_html_file_agent(request, model):
     content = ""
     last_err = None
-    for round_i in range(30):
-        if round_i == 0:
-            messages = [
-                {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                {"role": "user", "content": request},
-            ]
-        else:
-            messages = [
-                {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                {"role": "user", "content": request},
-                {"role": "assistant", "content": content[-6000:]},
-                {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
-            ]
-        text, err = chat_completion(messages, model, 4096, 0.35)
-        if err:
-            last_err = err
+    # 1) Первичная генерация: несколько попыток, если модель вернула ошибку/пустой ответ/не HTML.
+    for attempt in range(3):
+        content = ""
+        for round_i in range(30):
             if round_i == 0:
-                return None, None, err
-            break
-        chunk = _strip_code_fences(text)
-        if round_i == 0:
-            content = _extract_html_start(chunk)
-        else:
-            content = _merge_continuation(content, chunk)
-        if _html_complete(content):
+                messages = [
+                    {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+                    {"role": "user", "content": request},
+                ]
+            else:
+                messages = [
+                    {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+                    {"role": "user", "content": request},
+                    {"role": "assistant", "content": content[-6000:]},
+                    {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
+                ]
+            text, err = chat_completion(messages, model, 4096, 0.35)
+            chunk = _strip_code_fences(text) if text else ""
+            if err or not chunk.strip():
+                last_err = err or "модель вернула пустой ответ"
+                log.warning(f"html gen attempt {attempt + 1} round {round_i}: {last_err}")
+                break
+            if round_i == 0:
+                if "<html" not in chunk.lower():
+                    last_err = "модель вернула текст без HTML-кода"
+                    log.warning(f"html gen attempt {attempt + 1}: {last_err}")
+                    break
+                content = _extract_html_start(chunk)
+            else:
+                content = _merge_continuation(content, chunk)
+            if _html_complete(content):
+                break
+        if content.strip():
             break
     if not content.strip():
         return None, None, last_err or "ИИ не вернул HTML-код"
@@ -1744,6 +1852,34 @@ def create_html_file_agent(request, model):
             content += "\n</body>"
         if "</html>" not in low:
             content += "\n</html>"
+    # 2) Проверка кода и автоисправление ошибок (несуществующие id, синтаксис JS).
+    for fix_i in range(3):
+        issues = _html_checks(content)
+        if not issues:
+            break
+        log.warning(f"html checks failed (try {fix_i + 1}/3): {issues}")
+        fix_messages = _html_fix_messages(request, content, issues)
+        text, err = chat_completion(fix_messages, model, 4096, 0.25)
+        if err or not (text or "").strip():
+            last_err = err or "модель вернула пустой ответ при исправлении"
+            log.warning(f"html fix attempt {fix_i + 1} failed: {last_err}")
+            continue
+        fixed = _extract_html_start(_strip_code_fences(text))
+        fixed = _finish_html_with_continuation(fix_messages, fixed, model, 0.25)
+        if not fixed.strip() or not _html_complete(fixed):
+            log.warning("html fix incomplete; keeping previous version")
+            continue
+        new_issues = _html_checks(fixed)
+        if not new_issues:
+            content = fixed
+            break
+        if len(new_issues) <= len(issues):
+            content = fixed
+        log.warning(f"html fix {fix_i + 1} still has issues: {new_issues}")
+    issues = _html_checks(content)
+    if issues:
+        log.warning(f"html final issues: {issues}")
+        return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(issues[:3])
     m = re.search(r"([\w\-]+\.html?)", request or "", re.IGNORECASE)
     raw_name = m.group(1) if m else "index.html"
     filename = _sanitize_filename(raw_name, "html")
