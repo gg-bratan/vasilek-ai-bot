@@ -516,8 +516,8 @@ def _arena_request_locked(payload, timeout=180):
             # Cloudflare-проверка на стороне Arena: подождать и повторить ту же модель.
             if e.code == 403 and _is_cf_challenge(body):
                 cf_fails += 1
-                if cf_fails <= 2:
-                    wait = 6 if cf_fails == 1 else 12
+                if cf_fails <= 3:
+                    wait = 12 if cf_fails == 1 else (30 if cf_fails == 2 else 60)
                     log.warning(f"Arena Cloudflare challenge (попытка {cf_fails}) — жду {wait} с и повторяю")
                     time.sleep(wait)
                     continue
@@ -601,10 +601,9 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
             return text, None, am
         log.warning(f"Arena chat failed ({am}): {err}")
         if err == ARENA_CF_ERR:
+            # Проверка Cloudflare общая для всего IP — менять модель бессмысленно.
             cf_errors.append(am)
-            if len(cf_errors) >= 2:
-                break
-            continue
+            break
         if err:
             errors.append(err)
     if cf_errors:
