@@ -56,6 +56,16 @@ RELAY_INBOX = "vasilek_in_7f3a9c2e1b6d4a80"
 RELAY_OUTBOX = "vasilek_out_3c9e7b1d4f60a2c8"
 PENDING_FILE_META = {}
 PENDING_ATTACH = {}
+# Сильные ссылки на фоновые задачи: event loop хранит только слабые ссылки,
+# и задача без ссылки может быть собрана сборщиком мусора посреди работы.
+_BG_TASKS = set()
+
+
+def _spawn_bg(coro):
+    task = asyncio.create_task(coro)
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    return task
 
 # Публикация сгенерированных HTML-страниц на GitHub Pages аккаунта мини-приложения
 PUBLISH_TOKEN = os.getenv("PUBLISH_TOKEN", "")
@@ -537,6 +547,7 @@ async def relay_handle_support_invoice(bot, uid, payload):
         amount = int(payload.get("amount") or 0)
     except Exception:
         amount = 0
+    log.info(f"support_invoice: uid={uid} amount={amount}")
     if amount < SUPPORT_STARS_MIN or amount > SUPPORT_STARS_MAX:
         await relay_publish_support_error(uid, "Некорректная сумма звёзд.")
         return
@@ -551,11 +562,13 @@ async def relay_handle_support_invoice(bot, uid, payload):
             provider_token="",
             currency="XTR",
             prices=[LabeledPrice(label="Поддержка разработки", amount=amount)],
+            request_timeout=25,
         )
     except Exception as e:
-        log.warning(f"create_invoice_link failed: {e}")
+        log.warning(f"create_invoice_link failed: {e!r}", exc_info=True)
         await relay_publish_support_error(uid, "Telegram не смог создать счёт на звёзды. Попробуй ещё раз позже.")
         return
+    log.info(f"support_invoice link created: uid={uid} amount={amount} url={str(link)[:60]}…")
     await relay_publish_support_link(uid, link, amount)
 
 
@@ -647,7 +660,7 @@ async def relay_handle_user_message(bot, chat_id, text):
             pass
         await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
         stop = asyncio.Event()
-        ticker = asyncio.create_task(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
+        ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
         filename, data, err = await asyncio.to_thread(create_file_from_request, text, model)
         stop.set()
         try:
@@ -696,7 +709,7 @@ async def relay_handle_user_message(bot, chat_id, text):
         pass
     await relay_publish_progress(chat_id, 18, "Думаю над ответом…")
     stop = asyncio.Event()
-    ticker = asyncio.create_task(_progress_ticker(chat_id, 18, 82, "Думаю над ответом…", stop))
+    ticker = _spawn_bg(_progress_ticker(chat_id, 18, 82, "Думаю над ответом…", stop))
     msgs = build_messages(chat_id, text)
     ans, err = await asyncio.to_thread(chat_completion, msgs, model, 1500, 0.7)
     stop.set()
@@ -739,6 +752,7 @@ async def relay_handle_payload(bot, payload):
     uid = int(user.get("id") or 0)
     if not uid:
         return
+    log.info(f"relay event: type={kind} uid={uid}")
     if kind == "history":
         save_data(sync=False)
         sync_data_if_due()
@@ -764,7 +778,7 @@ async def relay_handle_payload(bot, payload):
             sync_data_if_due()
             att = PENDING_ATTACH.pop(upload_id, None)
             if att:
-                asyncio.create_task(relay_process_incoming_file(bot, uid, meta, att))
+                _spawn_bg(relay_process_incoming_file(bot, uid, meta, att))
             else:
                 PENDING_FILE_META[upload_id] = meta
         return
@@ -851,7 +865,7 @@ async def relay_process_incoming_file(bot, uid, meta, att):
             ]
         await relay_publish_progress(uid, 45, "Анализирую содержимое…")
         stop = asyncio.Event()
-        ticker = asyncio.create_task(_progress_ticker(uid, 45, 78, "Анализирую содержимое…", stop))
+        ticker = _spawn_bg(_progress_ticker(uid, 45, 78, "Анализирую содержимое…", stop))
         ans, err = await asyncio.to_thread(chat_completion, build_messages(uid, content), get_pref_model(uid), 2000, 0.6)
         stop.set()
         try:
@@ -879,6 +893,17 @@ async def relay_process_incoming_file(bot, uid, meta, att):
         log.warning(f"relay file processing error: {e}")
 
 
+async def relay_poll_forever(bot, base):
+    while True:
+        try:
+            await relay_poll_base(bot, base)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"relay poller {base} остановился: {e!r}", exc_info=True)
+        await asyncio.sleep(3)
+
+
 async def relay_poll_base(bot, base):
     cursor = None
     connector = aiohttp.TCPConnector(ssl=False)
@@ -904,7 +929,7 @@ async def relay_poll_base(bot, base):
                         cursor = ev.get("id")
                     if ev.get("attachment"):
                         try:
-                            asyncio.create_task(relay_handle_incoming_attachment(bot, ev))
+                            _spawn_bg(relay_handle_incoming_attachment(bot, ev))
                         except Exception as e:
                             log.warning(f"relay attachment error: {e}")
                         continue
@@ -915,7 +940,7 @@ async def relay_poll_base(bot, base):
                     try:
                         await relay_handle_payload(bot, payload)
                     except Exception as e:
-                        log.warning(f"relay handle error: {e}")
+                        log.warning(f"relay handle error: {e!r}", exc_info=True)
             except Exception as e:
                 log.warning(f"relay poll {base}: {e}")
                 await asyncio.sleep(5)
@@ -1410,7 +1435,7 @@ async def handle_file_request(msg: Message, request: str):
     await msg.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
     await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
     stop = asyncio.Event()
-    ticker = asyncio.create_task(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
+    ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
     filename, data, err = await asyncio.to_thread(create_file_from_request, request, model)
     stop.set()
     try:
@@ -1467,7 +1492,7 @@ async def ask_and_reply(msg: Message, user_content, history_text, extra_system=N
     await msg.bot.send_chat_action(msg.chat.id, ChatAction.TYPING)
     await relay_publish_progress(chat_id, 15, "Думаю над ответом…")
     stop = asyncio.Event()
-    ticker = asyncio.create_task(_progress_ticker(chat_id, 15, 80, "Думаю над ответом…", stop))
+    ticker = _spawn_bg(_progress_ticker(chat_id, 15, 80, "Думаю над ответом…", stop))
     msgs = build_messages(chat_id, user_content, extra_system=extra_system)
     text, err = await asyncio.to_thread(chat_completion, msgs, model, max_tokens, temperature)
     stop.set()
@@ -1803,7 +1828,7 @@ async def main():
     except Exception as e:
         log.warning(f"set_chat_menu_button failed: {e}")
     for base in RELAY_BASES:
-        asyncio.create_task(relay_poll_base(bot, base))
+        _spawn_bg(relay_poll_forever(bot, base))
     log.info("Релей синхронизации чата запущен")
     await dp.start_polling(bot)
 
