@@ -5,6 +5,7 @@ import json
 import html
 import ssl
 import time
+import random
 import base64
 import hashlib
 import hmac
@@ -146,7 +147,7 @@ HTML_AGENT_SYSTEM_PROMPT = (
     "кнопку «Заново», экран победы/поражения, красивую графику (canvas или CSS: частицы, свечение, анимации). "
     "Не используй alert/confirm/prompt — все сообщения и меню делай внутри страницы. "
     "Если просят САЙТ — сделай красивую страницу со всеми секциями, рабочими кнопками, формой с проверкой и адаптивной вёрсткой. "
-    "Пиши компактно, но полностью: весь код должен уместиться в ответ. "
+    "Не ограничивай размер игры или страницы искусственно: делай столько уровней, механик, врагов и экранов, сколько нужно для крутого результата. "
     "Обязательно проверь перед ответом, что каждый элемент, к которому обращается JS (getElementById, $('id'), querySelector('#id')), реально есть в HTML с таким id, "
     "и что в скрипте нет синтаксических ошибок. "
     "Если не хватает длины ответа — просто оборвись на коде, я попрошу продолжить; не пиши 'продолжение следует'."
@@ -369,8 +370,8 @@ def arena_fetch_models(timeout=20):
 
 
 def setup_arena_models():
-    """Забирает список моделей Arena и делает их основными. Возвращает True при успехе."""
-    global ARENA_MODELS, ARENA_DEFAULT_MODEL, MODELS, DEFAULT_MODEL
+    """Забирает список моделей Arena для генерации игр и файлов. Возвращает True при успехе."""
+    global ARENA_MODELS, ARENA_DEFAULT_MODEL
     ids = arena_fetch_models()
     if not ids:
         return False
@@ -386,16 +387,7 @@ def setup_arena_models():
     if not pick:
         pick = ids[0]
     ARENA_DEFAULT_MODEL = pick
-    ordered = [p for p in ARENA_PREFERRED_MODELS if p in ids]
-    for mid in ids:
-        if mid not in ordered:
-            ordered.append(mid)
-    menu = ordered[:5]
-    if pick not in menu:
-        menu.insert(0, pick)
-    MODELS = {mid: _arena_label(mid) for mid in menu}
-    DEFAULT_MODEL = pick
-    log.info(f"Arena: моделей {len(ids)}, основная {pick}")
+    log.info(f"Arena: моделей {len(ids)}, резервная {pick}")
     return True
 
 
@@ -410,8 +402,8 @@ def arena_ping_model(model):
 
 
 def select_working_arena_model():
-    """Проверяет, что модель Arena реально отвечает; при ошибке пробует следующую приоритетную."""
-    global ARENA_DEFAULT_MODEL, DEFAULT_MODEL
+    """Проверяет, что резервная модель Arena реально отвечает; при ошибке пробует следующую приоритетную."""
+    global ARENA_DEFAULT_MODEL
     candidates = []
     for m in [ARENA_DEFAULT_MODEL] + ARENA_PREFERRED_MODELS + ARENA_MODELS:
         if m and m in ARENA_MODELS and m not in candidates:
@@ -423,8 +415,6 @@ def select_working_arena_model():
         text, err = arena_ping_model(cand)
         if text and not err:
             ARENA_DEFAULT_MODEL = cand
-            DEFAULT_MODEL = cand
-            MODELS[cand] = _arena_label(cand)
             log.info(f"Arena ping ok: {cand}")
             return True, cand, None
         last_err = err
@@ -504,37 +494,52 @@ def _has_giga_file_part(messages):
     return False
 
 
-def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
-    # Документы из файлового хранилища GigaChat (часть type="file") обрабатывает только GigaChat;
-    # весь остальной текст, картинки, HTML и игры — через Arena AI.
-    # Если выбранная модель не отвечает (пустой ответ/ошибка), пробуем основную модель Arena, затем GigaChat.
+def arena_pick_random_model():
+    """Случайная модель Arena для создания игр и файлов."""
+    pool = [m for m in ARENA_MODELS if m]
+    if pool:
+        return random.choice(pool)
+    return ARENA_MODEL or ARENA_DEFAULT_MODEL or None
+
+
+def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
+    """Запрос к Arena AI для создания игр/файлов. Возвращает (text, err, model_used).
+    Если модель не указана — каждый раз выбирается случайная модель Arena; при сбое — резервные."""
+    if not ARENA_API_KEY:
+        return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY).", None
+    candidates = []
+    if model and (not ARENA_MODELS or model in ARENA_MODELS):
+        candidates.append(model)
+    elif ARENA_MODELS and not model:
+        candidates.append(arena_pick_random_model())
+    for cand in [ARENA_DEFAULT_MODEL, ARENA_MODEL] + ARENA_PREFERRED_MODELS + ARENA_MODELS:
+        if cand and cand not in candidates:
+            candidates.append(cand)
     errors = []
-    if ARENA_API_KEY and not _has_giga_file_part(messages):
-        arena_candidates = []
-        if model and model not in GIGA_MODELS:
-            arena_candidates.append(model)
-        for cand in (ARENA_DEFAULT_MODEL, ARENA_MODEL):
-            if cand and cand not in arena_candidates:
-                arena_candidates.append(cand)
-        for arena_model in arena_candidates:
-            payload = {
-                "model": arena_model,
-                "messages": messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            }
-            text, err = arena_request(payload)
-            if text and not err:
-                if model and arena_model != model:
-                    log.info(f"Arena: модель {model} не ответила, использована {arena_model}")
-                return text, None
-            log.warning(f"Arena failed ({arena_model}): {err}")
-            if err:
-                errors.append(err)
-    if GIGACHAT_API_KEY:
-        giga_model = model if model in GIGA_MODELS else GIGA_DEFAULT_MODEL
+    for am in candidates[:10]:
         payload = {
-            "model": giga_model,
+            "model": am,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        text, err = arena_request(payload)
+        if text and not err:
+            return text, None, am
+        log.warning(f"Arena chat failed ({am}): {err}")
+        if err:
+            errors.append(err)
+    return None, (errors[0] if errors else "⚠️ Не удалось получить ответ от Arena AI."), None
+
+
+def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
+    """Обычное общение — через GigaChat (модель, выбранная в /model).
+    Если GigaChat недоступен, пробуем резервную модель Arena."""
+    model = model if model in GIGA_MODELS else GIGA_DEFAULT_MODEL
+    errors = []
+    if GIGACHAT_API_KEY:
+        payload = {
+            "model": model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -544,9 +549,22 @@ def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
             return text, None
         if err:
             errors.append(err)
+            log.warning(f"GigaChat chat failed: {err}")
+    if ARENA_API_KEY and ARENA_DEFAULT_MODEL:
+        payload = {
+            "model": ARENA_DEFAULT_MODEL,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        text, err = arena_request(payload)
+        if text and not err:
+            return text, None
+        if err:
+            errors.append(err)
     if errors:
         return None, errors[0]
-    return None, "⚠️ ИИ не настроен (нет ARENA_API_KEY / GIGACHAT_API_KEY)."
+    return None, "⚠️ ИИ не настроен (нет GIGACHAT_API_KEY)."
 
 
 async def upload_file(filename, content, purpose="general", timeout=120):
@@ -581,10 +599,15 @@ async def upload_file(filename, content, purpose="general", timeout=120):
 
 
 def get_pref_model(chat_id):
+    """Модель для обычного общения — только из списка GigaChat."""
     m = DATA.get("prefs", {}).get(str(chat_id))
-    if m and (m in MODELS or m in ARENA_MODELS):
+    if m and m in GIGA_MODELS:
         return m
-    return DEFAULT_MODEL
+    return DEFAULT_MODEL if DEFAULT_MODEL in GIGA_MODELS else GIGA_DEFAULT_MODEL
+
+
+def _model_line(model_used):
+    return f"\n🤖 Модель: {model_used} (Arena AI)" if model_used else ""
 
 
 def get_history(chat_id):
@@ -1088,7 +1111,7 @@ async def relay_handle_user_message(bot, chat_id, text):
         await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
         stop = asyncio.Event()
         ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
-        filename, data, err = await asyncio.to_thread(create_file_from_request, text, model)
+        filename, data, err, model_used = await asyncio.to_thread(create_file_from_request, text)
         stop.set()
         try:
             await ticker
@@ -1107,6 +1130,7 @@ async def relay_handle_user_message(bot, chat_id, text):
         caption = f"📄 Готово: {filename}"
         if page_url:
             caption += f"\n🌐 {page_url}"
+        caption += _model_line(model_used)
         try:
             await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=caption[:1000])
         except Exception as e:
@@ -1116,7 +1140,7 @@ async def relay_handle_user_message(bot, chat_id, text):
             await relay_publish_text(chat_id, "assistant", msg_text)
             return
         await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
-        note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "")
+        note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
         push_history(chat_id, "assistant", note)
         DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
         save_data(sync=False)
@@ -1125,7 +1149,7 @@ async def relay_handle_user_message(bot, chat_id, text):
         await relay_publish_text(chat_id, "assistant", note)
         if page_url:
             try:
-                await bot.send_message(chat_id, f"🌐 Страница опубликована: {page_url}")
+                await bot.send_message(chat_id, f"🌐 Страница опубликована: {page_url}{_model_line(model_used)}")
             except Exception:
                 pass
         await relay_publish_progress(chat_id, 100, "Готово!")
@@ -1989,8 +2013,8 @@ def _html_fix_messages(request, content, issues):
 
 
 def _finish_html_with_continuation(base_messages, content, model, temperature=0.25):
-    """Если ответ оборвался, просит модель дописать HTML до </html>."""
-    for _ in range(8):
+    """Если ответ оборвался, просит модель дописать HTML до </html>. Возвращает (content, model)."""
+    for _ in range(12):
         if _html_complete(content):
             break
         cont_messages = [
@@ -1999,20 +2023,23 @@ def _finish_html_with_continuation(base_messages, content, model, temperature=0.
             {"role": "assistant", "content": content[-6000:]},
             {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами."},
         ]
-        more, err = chat_completion(cont_messages, model, 4096, temperature)
+        more, err, used = arena_chat(cont_messages, model, 4096, temperature)
+        if used:
+            model = used
         if err or not (more or "").strip():
             break
         content = _merge_continuation(content, _strip_code_fences(more))
-    return content
+    return content, model
 
 
-def create_html_file_agent(request, model):
+def create_html_file_agent(request, model=None):
     content = ""
     last_err = None
+    model_used = model if (model and model in ARENA_MODELS) else arena_pick_random_model()
     # 1) Первичная генерация: несколько попыток, если модель вернула ошибку/пустой ответ/не HTML.
     for attempt in range(3):
         content = ""
-        for round_i in range(30):
+        for round_i in range(60):
             if round_i == 0:
                 messages = [
                     {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
@@ -2025,7 +2052,9 @@ def create_html_file_agent(request, model):
                     {"role": "assistant", "content": content[-6000:]},
                     {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
                 ]
-            text, err = chat_completion(messages, model, 4096, 0.35)
+            text, err, used = arena_chat(messages, model_used, 4096, 0.35)
+            if used:
+                model_used = used
             chunk = _strip_code_fences(text) if text else ""
             if err or not chunk.strip():
                 last_err = err or "модель вернула пустой ответ"
@@ -2044,27 +2073,29 @@ def create_html_file_agent(request, model):
         if content.strip():
             break
     if not content.strip():
-        return None, None, last_err or "ИИ не вернул HTML-код"
+        return None, None, last_err or "ИИ не вернул HTML-код", model_used
     low = content.lower()
     if not _html_complete(content):
         if "</body>" not in low:
             content += "\n</body>"
         if "</html>" not in low:
             content += "\n</html>"
-    # 2) Проверка кода и автоисправление ошибок (несуществующие id, синтаксис JS).
+    # 2) Проверка кода и автоисправление ошибок (несуществующие id, синтаксис JS, запуск в jsdom).
     for fix_i in range(3):
         issues = _html_checks(content)
         if not issues:
             break
         log.warning(f"html checks failed (try {fix_i + 1}/3): {issues}")
         fix_messages = _html_fix_messages(request, content, issues)
-        text, err = chat_completion(fix_messages, model, 4096, 0.25)
+        text, err, used = arena_chat(fix_messages, model_used, 4096, 0.25)
+        if used:
+            model_used = used
         if err or not (text or "").strip():
             last_err = err or "модель вернула пустой ответ при исправлении"
             log.warning(f"html fix attempt {fix_i + 1} failed: {last_err}")
             continue
         fixed = _extract_html_start(_strip_code_fences(text))
-        fixed = _finish_html_with_continuation(fix_messages, fixed, model, 0.25)
+        fixed, model_used = _finish_html_with_continuation(fix_messages, fixed, model_used, 0.25)
         if not fixed.strip() or not _html_complete(fixed):
             log.warning("html fix incomplete; keeping previous version")
             continue
@@ -2078,11 +2109,11 @@ def create_html_file_agent(request, model):
     issues = _html_checks(content)
     if issues:
         log.warning(f"html final issues: {issues}")
-        return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(issues[:3])
+        return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(issues[:3]), model_used
     m = re.search(r"([\w\-]+\.html?)", request or "", re.IGNORECASE)
     raw_name = m.group(1) if m else "index.html"
     filename = _sanitize_filename(raw_name, "html")
-    return filename, content.encode("utf-8"), None
+    return filename, content.encode("utf-8"), None, model_used
 
 
 def _wait_url_live(url, timeout=150):
@@ -2185,12 +2216,15 @@ def build_file_from_spec(spec):
     return filename, data
 
 
-def create_file_from_request(request, model):
+def create_file_from_request(request):
+    """Создание файла или игры через случайную модель Arena AI. Возвращает (filename, data, err, model_used)."""
     if is_html_request(request):
-        return create_html_file_agent(request, model)
+        return create_html_file_agent(request)
     raw = ""
     spec = None
-    for round_i in range(12):
+    last_err = None
+    model_used = arena_pick_random_model()
+    for round_i in range(20):
         if round_i == 0:
             messages = [
                 {"role": "system", "content": FILE_SYSTEM_PROMPT},
@@ -2203,12 +2237,18 @@ def create_file_from_request(request, model):
                 {"role": "assistant", "content": raw[-6000:]},
                 {"role": "user", "content": "Продолжи JSON-ответ ровно с места обрыва, не повторяя уже написанное, без markdown и пояснений. Закончи корректный JSON."},
             ]
-        text, err = chat_completion(messages, model, 3000, 0.35)
+        text, err, used = arena_chat(messages, model_used, 3000, 0.35)
+        if used:
+            model_used = used
         if err:
+            last_err = err
             if not raw:
-                return None, None, err
+                return None, None, err, model_used
             break
-        chunk = _strip_code_fences(text)
+        chunk = _strip_code_fences(text) if text else ""
+        if not chunk.strip():
+            last_err = "модель вернула пустой ответ"
+            break
         raw = chunk if round_i == 0 else _merge_continuation(raw, chunk)
         spec = _extract_json_object(raw)
         if isinstance(spec, dict):
@@ -2216,24 +2256,23 @@ def create_file_from_request(request, model):
     if not isinstance(spec, dict):
         spec = {"filename": "vasilek-file.txt", "format": "txt", "content": (raw or "").strip()}
     if not any(spec.get(k) for k in ("content", "lines", "rows", "sheets", "slides")):
-        return None, None, "ИИ не вернул содержимое файла"
+        return None, None, last_err or "ИИ не вернул содержимое файла", model_used
     try:
         filename, data = build_file_from_spec(spec)
     except Exception as e:
         log.warning(f"build file error: {e}")
-        return None, None, f"Не удалось собрать файл: {e}"
-    return filename, data, None
+        return None, None, f"Не удалось собрать файл: {e}", model_used
+    return filename, data, None, model_used
 
 
 async def handle_file_request(msg: Message, request: str):
     chat_id = msg.chat.id
-    model = get_pref_model(chat_id)
     await relay_publish_progress(chat_id, 10, "Разбираю запрос на файл…")
     await msg.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
     await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
     stop = asyncio.Event()
     ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
-    filename, data, err = await asyncio.to_thread(create_file_from_request, request, model)
+    filename, data, err, model_used = await asyncio.to_thread(create_file_from_request, request)
     stop.set()
     try:
         await ticker
@@ -2243,7 +2282,8 @@ async def handle_file_request(msg: Message, request: str):
         await msg.answer(f"⚠️ {err or 'Не получилось создать файл.'}")
         return
     is_html = filename.lower().endswith((".html", ".htm"))
-    if len(data) > 49 * 1024 * 1024:
+    # Для HTML-игр/страниц лимита на размер нет — публикуем в любом случае.
+    if not is_html and len(data) > 49 * 1024 * 1024:
         await msg.answer("📦 Файл получился больше 49 МБ — слишком большой для Telegram.")
         return
     await relay_publish_progress(chat_id, 82, "Собираю файл…")
@@ -2254,21 +2294,23 @@ async def handle_file_request(msg: Message, request: str):
     caption = f"📄 Готово: {filename}"
     if page_url:
         caption += f"\n🌐 {page_url}"
+    caption += _model_line(model_used)
     try:
         await msg.answer_document(BufferedInputFile(data, filename=filename), caption=caption[:1000])
     except Exception as e:
         log.warning(f"send generated file failed: {e}")
-        await msg.answer("😔 Не удалось отправить файл, попробуй ещё раз.")
-        return
+        if not is_html:
+            await msg.answer("😔 Не удалось отправить файл, попробуй ещё раз.")
+            return
     await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
     DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
     DATA.setdefault("last", {})[str(chat_id)] = {"prompt": request, "answer": f"[файл] {filename}"}
     save_data()
-    note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "")
+    note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
     await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}", url=page_url)
     await relay_publish_text(chat_id, "assistant", note)
     if page_url:
-        await msg.answer(f"🌐 Страница опубликована: {page_url}")
+        await msg.answer(f"🌐 Страница опубликована: {page_url}{_model_line(model_used)}")
     await relay_publish_progress(chat_id, 100, "Готово!")
 
 
@@ -2388,24 +2430,24 @@ async def cmd_model(msg: Message):
     parts = (msg.text or "").split(maxsplit=1)
     if len(parts) > 1:
         mid = parts[1].strip()
-        if mid in MODELS or mid in ARENA_MODELS:
+        if mid in GIGA_MODELS:
             DATA.setdefault("prefs", {})[str(msg.chat.id)] = mid
             save_data()
             await msg.answer(f"🧠 Модель выбрана: {MODELS.get(mid, mid)}")
         else:
-            await msg.answer("Такой модели нет. Напиши /model, чтобы увидеть доступные.")
+            await msg.answer("Такой модели нет. Напиши /model, чтобы увидеть доступные модели GigaChat.")
         return
     cur = get_pref_model(msg.chat.id)
-    extra = ""
-    if ARENA_MODELS:
-        extra = f"\nДоступно моделей Arena: {len(ARENA_MODELS)}. Можно выбрать по id: /model <id>."
-    await msg.answer(f"🧠 Текущая модель: {MODELS.get(cur, cur)}{extra}\nВыбери другую:", reply_markup=model_kb())
+    await msg.answer(
+        f"🧠 Модель для общения: {MODELS.get(cur, cur)}\nВыбери другую (модели GigaChat):",
+        reply_markup=model_kb(),
+    )
 
 
 @dp.callback_query(F.data.startswith("model:"))
 async def cb_model(cb: CallbackQuery):
     mid = cb.data.split(":", 1)[1]
-    if mid in MODELS or mid in ARENA_MODELS:
+    if mid in GIGA_MODELS:
         DATA.setdefault("prefs", {})[str(cb.message.chat.id)] = mid
         save_data()
         await cb.message.edit_text(f"🧠 Модель выбрана: {MODELS.get(mid, mid)}")
