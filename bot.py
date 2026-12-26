@@ -323,6 +323,21 @@ def gigachat_request(payload, timeout=120):
     return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
 
 
+ARENA_CF_ERR = "⚠️ Arena AI сейчас временно ограничивает запросы (проверка Cloudflare). Попробуй ещё раз через минуту."
+
+
+def _is_cf_challenge(body):
+    """Cloudflare вернул HTML-заглушку вместо JSON (Just a moment / Attention Required)."""
+    b = str(body or "")[:4000].lower()
+    if "just a moment" in b:
+        return True
+    if "attention required" in b and "cloudflare" in b:
+        return True
+    if "challenges.cloudflare.com" in b or "cf-chl" in b:
+        return True
+    return False
+
+
 def arena_error_text(code, body):
     if code == 401:
         return "⚠️ Ключ Arena API не принят. Проверь секрет ARENA_API_KEY."
@@ -419,25 +434,9 @@ def select_working_arena_model():
             return True, cand, None
         last_err = err
         log.warning(f"Arena ping failed ({cand}): {err}")
+        if err == ARENA_CF_ERR:
+            break
     return False, None, last_err or f"нет ответа (проверено моделей: {tried})"
-
-
-def _diag_sync(data):
-    """Синхронная отправка диагностики (без секретов) в топик ntfy."""
-    try:
-        payload = dict(data or {})
-        payload.setdefault("ts", time.time())
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            "https://ntfy.adminforge.de/vasilek_diag_7c2e5a9f4b1d6e30",
-            data=body,
-            headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": "vasilek-bot"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=6, context=TLS) as r:
-            r.read()
-    except Exception:
-        pass
 
 
 def arena_request(payload, timeout=180):
@@ -445,7 +444,10 @@ def arena_request(payload, timeout=180):
         return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
     url = ARENA_BASE_URL + "/chat/completions"
     payload = dict(payload or {})
-    for attempt in range(2):
+    cf_fails = 0
+    tries_429 = 0
+    switched = False
+    for attempt in range(8):
         req = urllib.request.Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -479,7 +481,18 @@ def arena_request(payload, timeout=180):
                 body = e.read().decode("utf-8", "replace")
             except Exception:
                 pass
-            if e.code == 429 and attempt == 0:
+            # Cloudflare-проверка на стороне Arena: подождать и повторить ту же модель.
+            if e.code == 403 and _is_cf_challenge(body):
+                cf_fails += 1
+                if cf_fails <= 2:
+                    wait = 6 if cf_fails == 1 else 12
+                    log.warning(f"Arena Cloudflare challenge (попытка {cf_fails}) — жду {wait} с и повторяю")
+                    time.sleep(wait)
+                    continue
+                log.warning("Arena: Cloudflare не пропустил запрос после повторов")
+                return None, ARENA_CF_ERR
+            if e.code == 429 and tries_429 < 1:
+                tries_429 += 1
                 wait = 20
                 try:
                     wait = int(e.headers.get("Retry-After", 20))
@@ -488,16 +501,15 @@ def arena_request(payload, timeout=180):
                 time.sleep(min(wait, 45))
                 continue
             # Некоторые новые модели принимают только max_completion_tokens.
-            if e.code == 400 and attempt == 0 and "max_tokens" in body.lower() and "max_tokens" in payload:
+            if e.code == 400 and not switched and "max_tokens" in body.lower() and "max_tokens" in payload:
+                switched = True
                 payload = dict(payload)
                 payload["max_completion_tokens"] = payload.pop("max_tokens")
                 continue
             log.warning(f"Arena API error {e.code}: {body[:300]}")
-            _diag_sync({"stage": "arena_http", "model": payload.get("model"), "code": e.code, "body": str(body)[:600]})
             return None, arena_error_text(e.code, body)
         except Exception as e:
             log.warning(f"Arena error: {e}")
-            _diag_sync({"stage": "arena_exc", "model": payload.get("model"), "err": repr(e)[:300]})
             return None, "⚠️ Не удалось связаться с Arena AI. Попробуй чуть позже."
     return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
 
@@ -547,6 +559,8 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
         if text and not err:
             return text, None, am
         log.warning(f"Arena chat failed ({am}): {err}")
+        if err == ARENA_CF_ERR:
+            return None, err, None
         if err:
             errors.append(err)
     return None, (errors[0] if errors else "⚠️ Не удалось получить ответ от Arena AI."), None
@@ -717,20 +731,39 @@ def _split_by_bytes(text, limit=2600):
 async def _relay_post_many(topic, payloads):
     try:
         connector = aiohttp.TCPConnector(ssl=False)
-        timeout = aiohttp.ClientTimeout(total=8, sock_connect=5)
+        timeout = aiohttp.ClientTimeout(total=10, sock_connect=5)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as s:
             for p in payloads:
                 data = json.dumps(p, ensure_ascii=False).encode("utf-8")
                 for base in RELAY_BASES:
-                    try:
-                        async with s.post(
-                            f"{base}/{topic}",
-                            data=data,
-                            headers={"Content-Type": "text/plain; charset=utf-8"},
-                        ) as r:
-                            await r.read()
-                    except Exception as e:
-                        log.warning(f"relay post {base}: {e}")
+                    for attempt in range(4):
+                        try:
+                            async with s.post(
+                                f"{base}/{topic}",
+                                data=data,
+                                headers={"Content-Type": "text/plain; charset=utf-8"},
+                            ) as r:
+                                status = r.status
+                                hdr = r.headers
+                                await r.read()
+                            if status < 400:
+                                break
+                            if status in (429, 500, 502, 503, 504) and attempt < 3:
+                                wait = 2.0 * (attempt + 1)
+                                try:
+                                    wait = float(hdr.get("Retry-After") or wait)
+                                except Exception:
+                                    pass
+                                await asyncio.sleep(min(max(wait, 1.0), 8.0))
+                                continue
+                            log.warning(f"relay post {base} status {status}")
+                            break
+                        except Exception as e:
+                            log.warning(f"relay post {base}: {e}")
+                            if attempt < 3:
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
+                            break
     except Exception as e:
         log.warning(f"relay post failed: {e}")
 
@@ -787,17 +820,29 @@ async def relay_publish_file(uid, filename, data, caption="", mime=None, url=Non
         timeout = aiohttp.ClientTimeout(total=60, sock_connect=10)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as s:
             for base in RELAY_BASES:
-                try:
-                    async with s.put(
-                        f"{base}/{RELAY_OUTBOX}",
-                        data=data,
-                        headers={"Filename": f"f_{mid}", "Content-Type": "application/octet-stream"},
-                    ) as r:
-                        await r.read()
-                        if r.status < 400:
+                for attempt in range(3):
+                    try:
+                        async with s.put(
+                            f"{base}/{RELAY_OUTBOX}",
+                            data=data,
+                            headers={"Filename": f"f_{mid}", "Content-Type": "application/octet-stream"},
+                        ) as r:
+                            st = r.status
+                            await r.read()
+                        if st < 400:
                             ok = True
-                except Exception as e:
-                    log.warning(f"relay put file {base}: {e}")
+                            break
+                        log.warning(f"relay put file {base}: HTTP {st}")
+                        if st in (429, 500, 502, 503, 504) and attempt < 2:
+                            await asyncio.sleep(2.0 * (attempt + 1))
+                            continue
+                        break
+                    except Exception as e:
+                        log.warning(f"relay put file {base}: {e}")
+                        if attempt < 2:
+                            await asyncio.sleep(1.5 * (attempt + 1))
+                            continue
+                        break
     except Exception as e:
         log.warning(f"relay publish file failed: {e}")
     return ok
@@ -1062,7 +1107,7 @@ async def relay_publish_progress(uid, percent, stage, cid=None):
     await _relay_post_many(RELAY_OUTBOX, [payload])
 
 
-async def _progress_ticker(uid, start_pct, end_pct, stage, stop_event, step=7, interval=1.2):
+async def _progress_ticker(uid, start_pct, end_pct, stage, stop_event, step=10, interval=2.5):
     pct = start_pct
     while not stop_event.is_set() and pct < end_pct:
         try:
@@ -2325,7 +2370,8 @@ async def handle_file_request(msg: Message, request: str):
     await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
     DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
     DATA.setdefault("last", {})[str(chat_id)] = {"prompt": request, "answer": f"[файл] {filename}"}
-    save_data()
+    save_data(sync=False)
+    sync_data_if_due()
     note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
     await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}", url=page_url)
     await relay_publish_text(chat_id, "assistant", note)
