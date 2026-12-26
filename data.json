@@ -312,7 +312,8 @@
   "stats": {
     "messages": 33,
     "photos": 2,
-    "files": 5
+    "files": 5,
+    "stars": 1
   },
   "relay_seen": [
     "hmy1stqsvi6fmqqf",
@@ -391,6 +392,37 @@
     "hmy44vck2jposyev",
     "hmy44vhg88h20h5r",
     "smy44vpn5tewpoua",
-    "hmy4573ao5gx55sa"
+    "hmy4573ao5gx55sa",
+    "test1798272820",
+    "smy4581wj1xg75mm",
+    "hmy45jt4zli4wnhe",
+    "hmy45q6zs48i3zo6",
+    "smy45qctbmxnm6tb",
+    "hmy45t06857pzlu0"
+  ],
+  "stars_refunded": [
+    {
+      "uid": 6650910399,
+      "amount": 1,
+      "charge_id": "stxYN__rNXischdaEqRSSsl4KteKuBy8E9Sc2HUm1fTzRz3rmCfKVfvbyZRPCnVwh7szxZEzYLwswO6D8idJzk_dWo9f170R_GkWLOqnjvC5qh-kYnILpmTZBDbIcO3tcnw",
+      "ts": 1798273542.6047554,
+      "source": "startup"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 1,
+      "charge_id": "stxP7WBRQy1sY8suLmm6CgFzau2WGiOi_HlI_wsQQTPOgnmGiVXHbCle2T9eac60NPEQk26SpNInElCCOQPSqTR8kJiBAhGhP1PagzzHh5xCNlut6kPMLGKAa_mERva1kQ5",
+      "ts": 1798273709.6706285,
+      "source": "instant"
+    }
+  ],
+  "stars_payments": [
+    {
+      "uid": 6650910399,
+      "amount": 1,
+      "charge_id": "stxP7WBRQy1sY8suLmm6CgFzau2WGiOi_HlI_wsQQTPOgnmGiVXHbCle2T9eac60NPEQk26SpNInElCCOQPSqTR8kJiBAhGhP1PagzzHh5xCNlut6kPMLGKAa_mERva1kQ5",
+      "date": 1798273709.0175729,
+      "username": "Fifnid"
+    }
   ]
 }
