@@ -6,6 +6,7 @@ import html
 import ssl
 import time
 import random
+import threading
 import base64
 import hashlib
 import hmac
@@ -105,6 +106,11 @@ INLINE_IMAGE_LIMIT = 6 * 1024 * 1024
 TLS = ssl._create_unverified_context()
 _last_sync_ts = 0.0
 _sync_in_progress = False
+# Запросы к Arena идут строго по одному: параллельные POST-запросы пачкой
+# Cloudflare встречает проверкой «Just a moment…», а поодиночке пропускает.
+_ARENA_LOCK = threading.Lock()
+_ARENA_MIN_GAP = 1.2
+_arena_last_ts = 0.0
 
 SYSTEM_PROMPT = (
     "Ты — Васёк, дружелюбный и остроумный ИИ-помощник в Telegram. "
@@ -440,6 +446,17 @@ def select_working_arena_model():
 
 
 def arena_request(payload, timeout=180):
+    """Последовательный запрос к Arena: не чаще одного раза в _ARENA_MIN_GAP секунд."""
+    global _arena_last_ts
+    with _ARENA_LOCK:
+        gap = _ARENA_MIN_GAP - (time.time() - _arena_last_ts)
+        if gap > 0:
+            time.sleep(min(gap, _ARENA_MIN_GAP))
+        _arena_last_ts = time.time()
+        return _arena_request_locked(payload, timeout)
+
+
+def _arena_request_locked(payload, timeout=180):
     if not ARENA_API_KEY:
         return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
     url = ARENA_BASE_URL + "/chat/completions"
@@ -562,7 +579,7 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
         log.warning(f"Arena chat failed ({am}): {err}")
         if err == ARENA_CF_ERR:
             cf_errors.append(am)
-            if len(cf_errors) >= 3:
+            if len(cf_errors) >= 2:
                 break
             continue
         if err:
