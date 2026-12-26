@@ -532,12 +532,18 @@ def _arena_request_locked(payload, timeout=180):
                     pass
                 time.sleep(min(wait, 45))
                 continue
-            # Некоторые новые модели принимают только max_completion_tokens.
-            if e.code == 400 and not switched and "max_tokens" in body.lower() and "max_tokens" in payload:
-                switched = True
-                payload = dict(payload)
-                payload["max_completion_tokens"] = payload.pop("max_tokens")
-                continue
+            if e.code == 400 and "max_tokens" in body.lower():
+                # Если модель не принимает увеличенный лимит — возвращаемся к 4096.
+                if isinstance(payload.get("max_tokens"), int) and payload["max_tokens"] > 4096:
+                    payload = dict(payload)
+                    payload["max_tokens"] = 4096
+                    continue
+                # Некоторые новые модели принимают только max_completion_tokens.
+                if not switched and "max_tokens" in payload:
+                    switched = True
+                    payload = dict(payload)
+                    payload["max_completion_tokens"] = payload.pop("max_tokens")
+                    continue
             log.warning(f"Arena API error {e.code}: {body[:300]}")
             return None, arena_error_text(e.code, body)
         except Exception as e:
@@ -559,8 +565,10 @@ def _has_giga_file_part(messages):
 
 
 def arena_pick_random_model():
-    """Случайная модель Arena для создания игр и файлов."""
-    pool = [m for m in ARENA_MODELS if m]
+    """Случайная модель Arena для создания игр и файлов (из сильных проверенных моделей)."""
+    pool = [m for m in ARENA_PREFERRED_MODELS if m in ARENA_MODELS]
+    if not pool:
+        pool = [m for m in ARENA_MODELS if m]
     if pool:
         return random.choice(pool)
     return ARENA_MODEL or ARENA_DEFAULT_MODEL or None
@@ -2152,7 +2160,7 @@ def _finish_html_with_continuation(base_messages, content, model, temperature=0.
             {"role": "assistant", "content": _shield_lt(content[-6000:])},
             {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
         ]
-        more, err, used = arena_chat(cont_messages, model, 4096, temperature)
+        more, err, used = arena_chat(cont_messages, model, 8192, temperature)
         if used:
             model = used
         if err or not (more or "").strip():
@@ -2184,7 +2192,7 @@ def create_html_file_agent(request, model=None):
                     {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
                 ]
             t_round = time.time()
-            text, err, used = arena_chat(messages, model_used, 4096, 0.35)
+            text, err, used = arena_chat(messages, model_used, 8192, 0.35)
             if used:
                 model_used = used
             chunk = _strip_code_fences(text) if text else ""
@@ -2225,7 +2233,7 @@ def create_html_file_agent(request, model=None):
         log.warning(f"html checks failed (try {fix_i + 1}/3): {issues}")
         fix_messages = _html_fix_messages(request, content, issues)
         t_fix = time.time()
-        text, err, used = arena_chat(fix_messages, model_used, 4096, 0.25)
+        text, err, used = arena_chat(fix_messages, model_used, 8192, 0.25)
         if used:
             model_used = used
         if err or not (text or "").strip():
