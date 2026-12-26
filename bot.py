@@ -44,6 +44,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GIGACHAT_API_KEY = os.getenv("GIGACHAT_API_KEY", "")
 GIGACHAT_BASE_URL = os.getenv("GIGACHAT_BASE_URL", "https://api.aistudio.giga.chat")
 GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "GigaChat-4-708B-A41B")
+# Arena AI — OpenAI-совместимый API с передовыми моделями (Claude, GPT, Gemini и др.).
+ARENA_API_KEY = os.getenv("ARENA_API_KEY", "")
+ARENA_BASE_URL = os.getenv("ARENA_BASE_URL", "https://api.arena.ai/v1").rstrip("/")
+ARENA_MODEL = os.getenv("ARENA_MODEL", "").strip()
+ARENA_MODELS = []
+ARENA_DEFAULT_MODEL = ""
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_REPOSITORY = os.getenv("GITHUB_REPOSITORY", "")
 DATA_FILE = Path(__file__).parent / "data.json"
@@ -73,12 +79,20 @@ PUBLISH_REPO = os.getenv("PUBLISH_REPO", "ajhfk2012/vasilek-ai-bot")
 PUBLISH_BRANCH = os.getenv("PUBLISH_BRANCH", "main")
 PUBLISH_PAGES_BASE = os.getenv("PUBLISH_PAGES_BASE", "https://ajhfk2012.github.io/vasilek-ai-bot")
 
-MODELS = {
+GIGA_MODELS = {
     "GigaChat-4-708B-A41B": "🧠 Умный (GigaChat-4 708B)",
     "GigaChat-4-37B-A4B": "⚡ Быстрый (GigaChat-4 37B)",
     "GigaChat-3.5-Omni-435B-A28B": "👁 Мультимодальный (Omni)",
 }
-DEFAULT_MODEL = GIGACHAT_MODEL if GIGACHAT_MODEL in MODELS else "GigaChat-4-708B-A41B"
+GIGA_DEFAULT_MODEL = GIGACHAT_MODEL if GIGACHAT_MODEL in GIGA_MODELS else "GigaChat-4-708B-A41B"
+# Список моделей для меню (/model). При старте заменяется на доступные модели Arena, если ключ работает.
+MODELS = dict(GIGA_MODELS)
+DEFAULT_MODEL = GIGA_DEFAULT_MODEL
+ARENA_PREFERRED_MODELS = [
+    "claude-opus-5-6", "claude-fable-5-2", "claude-opus-5-5", "claude-fable-5-1",
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol",
+    "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-4-carbon",
+]
 MAX_HISTORY = 24
 RATE_LIMIT = 10
 MAX_FILE_BYTES = 18 * 1024 * 1024
@@ -118,12 +132,19 @@ FILE_SYSTEM_PROMPT = (
 )
 
 HTML_AGENT_SYSTEM_PROMPT = (
-    "Ты — веб-разработчик-агент. Пользователь просит сделать сайт или HTML-страницу. "
-    "Ты создаёшь ОДИН самодостаточный HTML-файл: весь CSS внутри <style>, весь JS внутри <script>, без внешних файлов и CDN, если не попросили иное. "
-    "Верни ТОЛЬКО HTML-код без markdown-обёртки и без пояснений. "
-    "Всегда начинай с <!DOCTYPE html> и заканчивай </html>. "
-    "Дизайн должен быть современным, красивым, адаптивным, со всеми секциями и рабочими кнопками. "
-    "Если не хватает длины ответа — просто оборвись, я попрошу продолжить; не пиши 'продолжение следует'."
+    "Ты — опытный фронтенд-разработчик и геймдизайнер. Пользователь просит сделать сайт, лендинг или веб-игру. "
+    "Ты создаёшь ОДИН полностью самодостаточный HTML-файл: весь CSS внутри <style>, весь JS внутри <script>, "
+    "без внешних файлов, картинок, шрифтов, библиотек и CDN. "
+    "Верни ТОЛЬКО HTML-код без markdown-обёртки, без пояснений и без текста до или после кода. "
+    "Всегда начинай с <!DOCTYPE html> и заканчивай </html>. Код должен быть рабочим, без синтаксических ошибок и заглушек. "
+    "Дизайн — современный, аккуратный, адаптивный под телефон и компьютер, с продуманной палитрой, типографикой и анимациями. "
+    "Если просят ИГРУ — сделай полноценную, увлекательную и играбельную игру: стартовый экран с названием и правилами, "
+    "управление с клавиатуры и с сенсорного экрана (кнопки или свайпы), счёт и рекорд, рост сложности или уровни, паузу, "
+    "кнопку «Заново», экран победы/поражения, красивую графику (canvas или CSS: частицы, свечение, анимации). "
+    "Не используй alert/confirm/prompt — все сообщения и меню делай внутри страницы. "
+    "Если просят САЙТ — сделай красивую страницу со всеми секциями, рабочими кнопками, формой с проверкой и адаптивной вёрсткой. "
+    "Пиши компактно, но полностью: весь код должен уместиться в ответ. "
+    "Если не хватает длины ответа — просто оборвись на коде, я попрошу продолжить; не пиши 'продолжение следует'."
 )
 
 
@@ -293,9 +314,178 @@ def gigachat_request(payload, timeout=120):
     return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
 
 
+def arena_error_text(code, body):
+    if code == 401:
+        return "⚠️ Ключ Arena API не принят. Проверь секрет ARENA_API_KEY."
+    if code == 403:
+        return "⚠️ Arena API отклонил запрос (403). Возможно, модель недоступна для ключа."
+    if code == 429:
+        return "⏳ Слишком много запросов к ИИ. Подожди минутку и повтори."
+    return f"⚠️ Ошибка Arena AI ({code}): {str(body or '')[:200]}"
+
+
+def _arena_label(mid):
+    low = str(mid or "").lower()
+    if "claude" in low:
+        return f"🧠 Claude ({mid})"
+    if "gpt" in low:
+        return f"⚡ GPT ({mid})"
+    if "gemini" in low:
+        return f"👁 Gemini ({mid})"
+    return f"🤖 {mid}"
+
+
+def arena_fetch_models(timeout=20):
+    if not ARENA_API_KEY:
+        return []
+    req = urllib.request.Request(
+        ARENA_BASE_URL + "/models",
+        headers={
+            "Authorization": f"Bearer {ARENA_API_KEY}",
+            "Accept": "application/json",
+            "User-Agent": "vasilek-bot",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    items = data.get("data") if isinstance(data, dict) else data
+    ids = []
+    if isinstance(items, list):
+        for m in items:
+            if isinstance(m, dict) and m.get("id"):
+                ids.append(str(m["id"]))
+            elif isinstance(m, str):
+                ids.append(m)
+    return ids
+
+
+def setup_arena_models():
+    """Забирает список моделей Arena и делает их основными. Возвращает True при успехе."""
+    global ARENA_MODELS, ARENA_DEFAULT_MODEL, MODELS, DEFAULT_MODEL
+    ids = arena_fetch_models()
+    if not ids:
+        return False
+    ARENA_MODELS = ids
+    pick = None
+    if ARENA_MODEL and ARENA_MODEL in ids:
+        pick = ARENA_MODEL
+    if not pick:
+        for pref in ARENA_PREFERRED_MODELS:
+            if pref in ids:
+                pick = pref
+                break
+    if not pick:
+        pick = ids[0]
+    ARENA_DEFAULT_MODEL = pick
+    ordered = [p for p in ARENA_PREFERRED_MODELS if p in ids]
+    for mid in ids:
+        if mid not in ordered:
+            ordered.append(mid)
+    menu = ordered[:5]
+    if pick not in menu:
+        menu.insert(0, pick)
+    MODELS = {mid: _arena_label(mid) for mid in menu}
+    DEFAULT_MODEL = pick
+    log.info(f"Arena: моделей {len(ids)}, основная {pick}")
+    return True
+
+
+def arena_request(payload, timeout=180):
+    if not ARENA_API_KEY:
+        return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
+    url = ARENA_BASE_URL + "/chat/completions"
+    payload = dict(payload or {})
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {ARENA_API_KEY}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "vasilek-bot",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            choices = data.get("choices") or []
+            msg = (choices[0].get("message") if choices else None) or {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = "".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+            content = str(content or "").strip()
+            if not content:
+                return None, "⚠️ Модель вернула пустой ответ. Попробуй ещё раз."
+            return content, None
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            if e.code == 429 and attempt == 0:
+                wait = 20
+                try:
+                    wait = int(e.headers.get("Retry-After", 20))
+                except Exception:
+                    pass
+                time.sleep(min(wait, 45))
+                continue
+            # Некоторые новые модели принимают только max_completion_tokens.
+            if e.code == 400 and attempt == 0 and "max_tokens" in body.lower() and "max_tokens" in payload:
+                payload = dict(payload)
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
+                continue
+            log.warning(f"Arena API error {e.code}: {body[:300]}")
+            return None, arena_error_text(e.code, body)
+        except Exception as e:
+            log.warning(f"Arena error: {e}")
+            return None, "⚠️ Не удалось связаться с Arena AI. Попробуй чуть позже."
+    return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
+
+
+def _has_giga_file_part(messages):
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "file":
+                    return True
+    return False
+
+
 def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
+    # Документы из файлового хранилища GigaChat (часть type="file") обрабатывает только GigaChat;
+    # весь остальной текст, картинки, HTML и игры — через Arena AI.
+    if ARENA_API_KEY and not _has_giga_file_part(messages):
+        arena_model = None
+        if model and model not in GIGA_MODELS:
+            arena_model = model
+        elif ARENA_DEFAULT_MODEL:
+            arena_model = ARENA_DEFAULT_MODEL
+        elif ARENA_MODEL:
+            arena_model = ARENA_MODEL
+        if arena_model:
+            payload = {
+                "model": arena_model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            text, err = arena_request(payload)
+            if text and not err:
+                return text, None
+            log.warning(f"Arena failed ({arena_model}): {err}")
+            if not GIGACHAT_API_KEY:
+                return None, err or "⚠️ Не удалось получить ответ от Arena AI."
+    giga_model = model if model in GIGA_MODELS else GIGA_DEFAULT_MODEL
     payload = {
-        "model": model or DEFAULT_MODEL,
+        "model": giga_model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -335,7 +525,10 @@ async def upload_file(filename, content, purpose="general", timeout=120):
 
 
 def get_pref_model(chat_id):
-    return DATA.get("prefs", {}).get(str(chat_id), DEFAULT_MODEL)
+    m = DATA.get("prefs", {}).get(str(chat_id))
+    if m and (m in MODELS or m in ARENA_MODELS):
+        return m
+    return DEFAULT_MODEL
 
 
 def get_history(chat_id):
@@ -1467,9 +1660,18 @@ def _merge_continuation(content, addition):
     return content + a
 
 
+GAME_WORDS_RE = r"(игру|игры|игрой|игрушк\w*|game|змейк\w*|тетрис\w*|2048|flappy|флэппи|аркад\w*|платформер\w*|лабиринт\w*|сапер\w*|крестики-?нолики|пазл\w*|квест\w*|викторин\w*)"
+
+
 def is_html_request(text):
     low = (text or "").lower().replace("ё", "е")
-    return bool(re.search(r"(сайт|лендинг|веб-?страниц|html|хтмл|визитк|одностраничник)", low))
+    if re.search(r"(сайт|лендинг|веб-?страниц|html|хтмл|визитк|одностраничник)", low):
+        return True
+    if re.search(r"\b(сделай|создай|напиши|сверстай|разработай|собери|сделать|создать|написать|сделаем)\b[^\n]{0,60}\b" + GAME_WORDS_RE + r"\b", low):
+        return True
+    if re.search(r"\b(змейк\w*|тетрис\w*|2048|flappy|флэппи|аркад\w*|платформер\w*|лабиринт\w*|сапер\w*|крестики-?нолики)\b", low):
+        return True
+    return False
 
 
 def create_html_file_agent(request, model):
@@ -1488,7 +1690,7 @@ def create_html_file_agent(request, model):
                 {"role": "assistant", "content": content[-6000:]},
                 {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с <!DOCTYPE html> или <html>, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами."},
             ]
-        text, err = chat_completion(messages, model, 3000, 0.35)
+        text, err = chat_completion(messages, model, 4096, 0.35)
         if err:
             last_err = err
             if round_i == 0:
@@ -1513,6 +1715,23 @@ def create_html_file_agent(request, model):
     raw_name = m.group(1) if m else "index.html"
     filename = _sanitize_filename(raw_name, "html")
     return filename, content.encode("utf-8"), None
+
+
+def _wait_url_live(url, timeout=150):
+    """GitHub Pages собирается 20–90 секунд — ждём, пока страница реально откроется."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            check_url = url + ("&" if "?" in url else "?") + "check=" + str(int(time.time()))
+            req = urllib.request.Request(check_url, headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(req, timeout=15, context=TLS) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+    log.warning(f"publish: страница не ответила 200 за {timeout}s: {url}")
+    return False
 
 
 def publish_html_to_site(filename, data):
@@ -1543,7 +1762,9 @@ def publish_html_to_site(filename, data):
         )
         with urllib.request.urlopen(req, timeout=30, context=TLS) as r:
             r.read()
-        return f"{PUBLISH_PAGES_BASE.rstrip('/')}/generated/{slug}"
+        url = f"{PUBLISH_PAGES_BASE.rstrip('/')}/generated/{slug}"
+        _wait_url_live(url, 150)
+        return url
     except Exception as e:
         log.warning(f"publish html failed: {e}")
         return None
@@ -1685,9 +1906,12 @@ async def handle_file_request(msg: Message, request: str):
 
 def looks_like_file_request(text):
     low = (text or "").lower().replace("ё", "е")
-    verb = r"\b(создай|сделай|сформируй|сгенерируй|собери|подготовь|оформи|выгрузи|сверстай|напиши|отправь|пришли|скинь|сделать|создать|сформировать|сгенерировать|подготовить|отправить|прислать)\b"
+    verb = r"\b(создай|сделай|сформируй|сгенерируй|собери|подготовь|оформи|выгрузи|сверстай|напиши|отправь|пришли|скинь|сделать|создать|сформировать|сгенерировать|подготовить|отправить|прислать|сделаем|разработай)\b"
     noun = r"\b(файл\w*|документ\w*|таблиц\w*|презентац\w*|сайт\w*|лендинг\w*|веб-?страниц\w*|html-?страниц\w*|pdf|docx|xlsx|pptx|csv|json|txt|md|html|xml|svg|zip|word|excel|пдф|ворд|эксель|файлом)\b"
     if re.search(verb, low) and re.search(noun, low):
+        return True
+    # «сделай игру», «создай змейку», «напиши тетрис» и т.п. — тоже создание HTML-файла.
+    if re.search(r"\b(сделай|создай|напиши|сверстай|разработай|собери|сделать|создать|написать|сделаем)\b[^\n]{0,60}\b" + GAME_WORDS_RE + r"\b", low):
         return True
     if re.search(r"\b(нужен|нужна|нужно|хочу|можно|давай)\b.{0,40}\b(файл|pdf|docx|xlsx|pptx|csv|excel|word|таблиц\w*|презентац\w*|сайт\w*|лендинг\w*)\b", low):
         return True
@@ -1729,7 +1953,7 @@ async def ask_fun(msg: Message, prompt: str):
 @dp.message(Command("start"))
 async def cmd_start(msg: Message):
     await msg.answer(
-        "👋 Привет! Я — <b>Васёк</b>, твой ИИ-приятель на GigaChat.\n\n"
+        "👋 Привет! Я — <b>Васёк</b>, твой ИИ-приятель.\n\n"
         "Что я умею:\n"
         "• 💬 болтать на любые темы и отвечать на вопросы;\n"
         "• 💻 писать и объяснять код;\n"
@@ -1793,17 +2017,30 @@ async def cmd_reset(msg: Message):
 
 @dp.message(Command("model"))
 async def cmd_model(msg: Message):
+    parts = (msg.text or "").split(maxsplit=1)
+    if len(parts) > 1:
+        mid = parts[1].strip()
+        if mid in MODELS or mid in ARENA_MODELS:
+            DATA.setdefault("prefs", {})[str(msg.chat.id)] = mid
+            save_data()
+            await msg.answer(f"🧠 Модель выбрана: {MODELS.get(mid, mid)}")
+        else:
+            await msg.answer("Такой модели нет. Напиши /model, чтобы увидеть доступные.")
+        return
     cur = get_pref_model(msg.chat.id)
-    await msg.answer(f"🧠 Текущая модель: {MODELS.get(cur, cur)}\nВыбери другую:", reply_markup=model_kb())
+    extra = ""
+    if ARENA_MODELS:
+        extra = f"\nДоступно моделей Arena: {len(ARENA_MODELS)}. Можно выбрать по id: /model <id>."
+    await msg.answer(f"🧠 Текущая модель: {MODELS.get(cur, cur)}{extra}\nВыбери другую:", reply_markup=model_kb())
 
 
 @dp.callback_query(F.data.startswith("model:"))
 async def cb_model(cb: CallbackQuery):
     mid = cb.data.split(":", 1)[1]
-    if mid in MODELS:
+    if mid in MODELS or mid in ARENA_MODELS:
         DATA.setdefault("prefs", {})[str(cb.message.chat.id)] = mid
         save_data()
-        await cb.message.edit_text(f"🧠 Модель выбрана: {MODELS[mid]}")
+        await cb.message.edit_text(f"🧠 Модель выбрана: {MODELS.get(mid, mid)}")
     await cb.answer()
 
 
@@ -2063,6 +2300,22 @@ async def main():
         log.info("Кнопка меню с мини-приложением установлена")
     except Exception as e:
         log.warning(f"set_chat_menu_button failed: {e}")
+    if ARENA_API_KEY:
+        arena_err = None
+        try:
+            arena_ok = await asyncio.to_thread(setup_arena_models)
+        except Exception as e:
+            arena_ok = False
+            arena_err = repr(e)
+        log.info(f"Arena init: ok={arena_ok}, models={len(ARENA_MODELS)}, default={ARENA_DEFAULT_MODEL or '-'}, err={arena_err}")
+        await relay_diag({
+            "stage": "arena_init",
+            "ok": bool(arena_ok),
+            "count": len(ARENA_MODELS),
+            "default": ARENA_DEFAULT_MODEL,
+            "models": ARENA_MODELS[:50],
+            "err": arena_err,
+        })
     for base in RELAY_BASES:
         _spawn_bg(relay_poll_forever(bot, base))
     log.info("Релей синхронизации чата запущен")
