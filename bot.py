@@ -569,6 +569,17 @@ async def relay_diag(data):
         pass
 
 
+def _tx_ts(tx):
+    """Дата транзакции звёзд: в aiogram это datetime, в Bot API — unix time."""
+    d = getattr(tx, "date", None)
+    try:
+        if hasattr(d, "timestamp"):
+            return int(d.timestamp())
+        return int(d or 0)
+    except Exception:
+        return 0
+
+
 async def _send_stars_reply(bot, uid, text):
     try:
         await bot.send_message(chat_id=int(uid), text=text)
@@ -652,7 +663,7 @@ async def refund_pending_owner_stars(bot):
             brief.append({
                 "id": str(getattr(tx, "id", "") or ""),
                 "amount": int(getattr(tx, "amount", 0) or 0),
-                "date": int(getattr(tx, "date", 0) or 0),
+                "date": _tx_ts(tx),
                 "src_type": getattr(src, "type", None),
                 "src_tx_type": getattr(src, "transaction_type", None),
                 "src_user": int(getattr(user, "id", 0) or 0) if user is not None else None,
@@ -675,7 +686,7 @@ async def refund_pending_owner_stars(bot):
             cid = str(getattr(tx, "id", "") or "")
             if not cid or cid in refunded:
                 continue
-            candidates.append((int(getattr(tx, "date", 0) or 0), cid, amount))
+            candidates.append((_tx_ts(tx), cid, amount))
         except Exception:
             continue
     if not candidates:
