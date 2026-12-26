@@ -548,6 +548,7 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
         if cand and cand not in candidates:
             candidates.append(cand)
     errors = []
+    cf_errors = []
     for am in candidates[:10]:
         payload = {
             "model": am,
@@ -560,9 +561,14 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
             return text, None, am
         log.warning(f"Arena chat failed ({am}): {err}")
         if err == ARENA_CF_ERR:
-            return None, err, None
+            cf_errors.append(am)
+            if len(cf_errors) >= 3:
+                break
+            continue
         if err:
             errors.append(err)
+    if cf_errors:
+        return None, "⚠️ Arena AI сейчас временно ограничивает запросы (проверка Cloudflare). Попробуй ещё раз через минуту.", None
     return None, (errors[0] if errors else "⚠️ Не удалось получить ответ от Arena AI."), None
 
 
@@ -1261,6 +1267,10 @@ async def relay_handle_payload(bot, payload):
         seen.append(cid)
         if len(seen) > 400:
             del seen[: len(seen) - 400]
+        # Сразу сохраняем отметку об обработанном сообщении, чтобы после перезапуска
+        # бот не обрабатывал старые сообщения из релея повторно.
+        save_data(sync=False)
+        sync_data_if_due(0)
     user = validate_webapp_user(str(payload.get("initData") or ""))
     if not user:
         log.warning("relay: initData не прошёл проверку")
