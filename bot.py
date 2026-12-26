@@ -682,6 +682,24 @@ def _model_line(model_used):
     return f"\n🤖 Модель: {model_used} (Arena AI)" if model_used else ""
 
 
+def _diag_sync(data):
+    """Короткая диагностика (без секретов) в топик ntfy; безопасна из рабочих потоков."""
+    try:
+        payload = dict(data or {})
+        payload.setdefault("ts", time.time())
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            "https://ntfy.adminforge.de/vasilek_diag_7c2e5a9f4b1d6e30",
+            data=body,
+            headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": "vasilek-bot"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6, context=TLS) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def get_history(chat_id):
     return DATA.setdefault("histories", {}).setdefault(str(chat_id), [])
 
@@ -2147,6 +2165,8 @@ def create_html_file_agent(request, model=None):
     content = ""
     last_err = None
     model_used = model if (model and model in ARENA_MODELS) else arena_pick_random_model()
+    t_game = time.time()
+    _diag_sync({"stage": "game_start", "model": model_used, "req": (request or "")[:60]})
     # 1) Первичная генерация: несколько попыток, если модель вернула ошибку/пустой ответ/не HTML.
     for attempt in range(3):
         content = ""
@@ -2163,6 +2183,7 @@ def create_html_file_agent(request, model=None):
                     {"role": "assistant", "content": _shield_lt(content[-6000:])},
                     {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
                 ]
+            t_round = time.time()
             text, err, used = arena_chat(messages, model_used, 4096, 0.35)
             if used:
                 model_used = used
@@ -2170,20 +2191,24 @@ def create_html_file_agent(request, model=None):
             if err or not chunk.strip():
                 last_err = err or "модель вернула пустой ответ"
                 log.warning(f"html gen attempt {attempt + 1} round {round_i}: {last_err}")
+                _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": str(last_err)[:80], "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
                 break
             if round_i == 0:
                 if "<html" not in chunk.lower():
                     last_err = "модель вернула текст без HTML-кода"
                     log.warning(f"html gen attempt {attempt + 1}: {last_err}")
+                    _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": last_err, "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
                     break
                 content = _extract_html_start(chunk)
             else:
                 content = _merge_continuation(content, chunk)
+            _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": None, "chunk": len(chunk or ""), "len": len(content), "complete": _html_complete(content), "ms": int((time.time() - t_round) * 1000)})
             if _html_complete(content):
                 break
         if content.strip():
             break
     if not content.strip():
+        _diag_sync({"stage": "game_end", "ok": False, "err": str(last_err)[:120], "ms": int((time.time() - t_game) * 1000)})
         return None, None, last_err or "ИИ не вернул HTML-код", model_used
     low = content.lower()
     if not _html_complete(content):
@@ -2194,21 +2219,25 @@ def create_html_file_agent(request, model=None):
     # 2) Проверка кода и автоисправление ошибок (несуществующие id, синтаксис JS, запуск в jsdom).
     for fix_i in range(3):
         issues = _html_checks(content)
+        _diag_sync({"stage": "game_check", "try": fix_i + 1, "len": len(content), "issues": [str(i)[:80] for i in issues[:3]]})
         if not issues:
             break
         log.warning(f"html checks failed (try {fix_i + 1}/3): {issues}")
         fix_messages = _html_fix_messages(request, content, issues)
+        t_fix = time.time()
         text, err, used = arena_chat(fix_messages, model_used, 4096, 0.25)
         if used:
             model_used = used
         if err or not (text or "").strip():
             last_err = err or "модель вернула пустой ответ при исправлении"
             log.warning(f"html fix attempt {fix_i + 1} failed: {last_err}")
+            _diag_sync({"stage": "game_fix", "try": fix_i + 1, "err": str(last_err)[:80], "ms": int((time.time() - t_fix) * 1000)})
             continue
         fixed = _extract_html_start(_strip_code_fences(text))
         fixed, model_used = _finish_html_with_continuation(fix_messages, fixed, model_used, 0.25)
         if not fixed.strip() or not _html_complete(fixed):
             log.warning("html fix incomplete; keeping previous version")
+            _diag_sync({"stage": "game_fix", "try": fix_i + 1, "err": "incomplete", "chunk": len(fixed), "ms": int((time.time() - t_fix) * 1000)})
             continue
         new_issues = _html_checks(fixed)
         if not new_issues:
@@ -2218,6 +2247,7 @@ def create_html_file_agent(request, model=None):
             content = fixed
         log.warning(f"html fix {fix_i + 1} still has issues: {new_issues}")
     issues = _html_checks(content)
+    _diag_sync({"stage": "game_end", "ok": not issues, "len": len(content), "issues": [str(i)[:80] for i in issues[:3]], "ms": int((time.time() - t_game) * 1000)})
     if issues:
         log.warning(f"html final issues: {issues}")
         return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(issues[:3]), model_used
