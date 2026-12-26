@@ -540,6 +540,102 @@ async def relay_publish_support_error(uid, error):
 
 SUPPORT_STARS_MIN = 1
 SUPPORT_STARS_MAX = 10000
+# Владелец бота @Fifnid: его собственные оплаты звёздами возвращаем автоматически.
+OWNER_ID = int(os.getenv("OWNER_ID", "6650910399") or 0)
+AUTO_REFUND_OWNER_STARS = os.getenv("AUTO_REFUND_OWNER_STARS", "1") != "0"
+
+
+async def _send_stars_reply(bot, uid, text):
+    try:
+        await bot.send_message(chat_id=int(uid), text=text)
+    except Exception as e:
+        log.warning(f"stars notify tg failed: {e}")
+    await relay_publish_text(uid, "assistant", text)
+
+
+async def refund_owner_stars(bot, uid, charge_id, amount, source="auto"):
+    """Возвращает оплаченные звёзды владельцу через refundStarPayment."""
+    if not uid or not charge_id:
+        return False
+    refunded = DATA.setdefault("stars_refunded", [])
+    if any(isinstance(r, dict) and str(r.get("charge_id")) == str(charge_id) for r in refunded):
+        return False
+    try:
+        ok = await bot.refund_star_payment(
+            user_id=int(uid),
+            telegram_payment_charge_id=str(charge_id),
+            request_timeout=25,
+        )
+    except Exception as e:
+        log.warning(f"refund_star_payment failed: uid={uid} charge={charge_id} err={e!r}", exc_info=True)
+        return False
+    if not ok:
+        log.warning(f"refund_star_payment returned False: uid={uid} charge={charge_id}")
+        return False
+    refunded.append({
+        "uid": int(uid),
+        "amount": int(amount or 0),
+        "charge_id": str(charge_id),
+        "ts": time.time(),
+        "source": source,
+    })
+    if len(refunded) > 200:
+        del refunded[: len(refunded) - 200]
+    save_data(sync=False)
+    sync_data_if_due()
+    log.info(f"stars refunded: uid={uid} amount={amount} charge={charge_id} source={source}")
+    if source == "instant":
+        text = f"⭐ Получил {amount} ⭐ и сразу вернул обратно — звёзды снова на твоём балансе."
+    else:
+        text = f"↩️ Вернул тебе {amount} ⭐ — звёзды снова на твоём балансе."
+    await _send_stars_reply(bot, uid, text)
+    return True
+
+
+async def refund_pending_owner_stars(bot):
+    """Возвращает звёзды владельца: сохранённые платежи и тестовый донат 1 ⭐ из истории."""
+    if not OWNER_ID or not AUTO_REFUND_OWNER_STARS:
+        return
+    refunded = {str(r.get("charge_id")) for r in DATA.get("stars_refunded", []) if isinstance(r, dict)}
+    for p in list(DATA.get("stars_payments", []) or []):
+        if not isinstance(p, dict):
+            continue
+        if int(p.get("uid") or 0) != OWNER_ID:
+            continue
+        cid = str(p.get("charge_id") or "")
+        if not cid or cid in refunded:
+            continue
+        amount = int(p.get("amount") or 0)
+        if await refund_owner_stars(bot, OWNER_ID, cid, amount, source="startup"):
+            refunded.add(cid)
+    try:
+        txs = await bot.get_star_transactions(limit=100, request_timeout=25)
+    except Exception as e:
+        log.warning(f"get_star_transactions failed: {e!r}")
+        return
+    candidates = []
+    for tx in (getattr(txs, "transactions", None) or []):
+        try:
+            amount = int(getattr(tx, "amount", 0) or 0)
+            if amount != 1:
+                continue
+            src = getattr(tx, "source", None)
+            user = getattr(src, "user", None) if src is not None else None
+            if user is None or int(getattr(user, "id", 0) or 0) != OWNER_ID:
+                continue
+            cid = str(getattr(tx, "id", "") or "")
+            if not cid or cid in refunded:
+                continue
+            candidates.append((int(getattr(tx, "date", 0) or 0), cid, amount))
+        except Exception:
+            continue
+    if not candidates:
+        log.info("refund_pending_owner_stars: платежей для возврата нет")
+        return
+    candidates.sort(reverse=True)
+    _date, cid, amount = candidates[0]
+    log.info(f"refund_pending_owner_stars: найден платёж {cid} на {amount} ⭐, возвращаю")
+    await refund_owner_stars(bot, OWNER_ID, cid, amount, source="startup")
 
 
 async def relay_handle_support_invoice(bot, uid, payload):
@@ -1665,9 +1761,37 @@ async def on_successful_payment(msg: Message):
     sp = msg.successful_payment
     total = int(getattr(sp, "total_amount", 0) or 0)
     uid = msg.from_user.id if msg.from_user else msg.chat.id
+    charge_id = str(getattr(sp, "telegram_payment_charge_id", "") or "")
     DATA["stats"]["stars"] = DATA["stats"].get("stars", 0) + total
+    payments = DATA.setdefault("stars_payments", [])
+    payments.append({
+        "uid": int(uid),
+        "amount": total,
+        "charge_id": charge_id,
+        "date": time.time(),
+        "username": ((msg.from_user.username if msg.from_user else "") or ""),
+    })
+    if len(payments) > 200:
+        del payments[:-200]
     save_data(sync=False)
     sync_data_if_due()
+    log.info(f"successful_payment: uid={uid} total={total} charge={charge_id}")
+    # Оплаты владельца (@Fifnid) сразу возвращаем ему же на баланс.
+    if uid == OWNER_ID and AUTO_REFUND_OWNER_STARS and charge_id:
+        if await refund_owner_stars(msg.bot, uid, charge_id, total, source="instant"):
+            return
+    # Обычные донаты: уведомляем владельца, звёзды уже автоматически на балансе бота.
+    if uid != OWNER_ID and OWNER_ID:
+        uname = ("@" + msg.from_user.username) if (msg.from_user and msg.from_user.username) else (
+            (msg.from_user.first_name if msg.from_user else "") or "пользователь"
+        )
+        try:
+            await msg.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"💰 Пришла поддержка: {total} ⭐ от {uname} (ID {uid}). Звёзды уже на балансе бота.",
+            )
+        except Exception as e:
+            log.warning(f"owner stars notify failed: {e}")
     text = f"⭐ Спасибо за поддержку! Отправлено {total} ⭐ разработчику @Fifnid."
     try:
         await msg.answer(text)
@@ -1830,6 +1954,7 @@ async def main():
     for base in RELAY_BASES:
         _spawn_bg(relay_poll_forever(bot, base))
     log.info("Релей синхронизации чата запущен")
+    _spawn_bg(refund_pending_owner_stars(bot))
     await dp.start_polling(bot)
 
 
