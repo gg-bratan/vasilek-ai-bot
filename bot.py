@@ -33,6 +33,8 @@ from aiogram.types import (
     BufferedInputFile,
     MenuButtonWebApp,
     WebAppInfo,
+    LabeledPrice,
+    PreCheckoutQuery,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -499,6 +501,64 @@ async def relay_send_history(uid, since_ts=0):
         await relay_publish_text(uid, role, str(it.get("content") or "")[:4000], ts=it.get("ts"))
 
 
+async def relay_publish_support_link(uid, url, amount):
+    if not uid or not url:
+        return
+    payload = {
+        "v": 1,
+        "type": "support_link",
+        "uid": int(uid),
+        "url": str(url),
+        "amount": int(amount or 0),
+        "ts": time.time(),
+    }
+    await _relay_post_many(RELAY_OUTBOX, [payload])
+
+
+async def relay_publish_support_error(uid, error):
+    if not uid:
+        return
+    payload = {
+        "v": 1,
+        "type": "support_error",
+        "uid": int(uid),
+        "error": str(error or "Не удалось создать счёт на оплату.")[:200],
+        "ts": time.time(),
+    }
+    await _relay_post_many(RELAY_OUTBOX, [payload])
+
+
+SUPPORT_STARS_MIN = 1
+SUPPORT_STARS_MAX = 10000
+
+
+async def relay_handle_support_invoice(bot, uid, payload):
+    try:
+        amount = int(payload.get("amount") or 0)
+    except Exception:
+        amount = 0
+    if amount < SUPPORT_STARS_MIN or amount > SUPPORT_STARS_MAX:
+        await relay_publish_support_error(uid, "Некорректная сумма звёзд.")
+        return
+    title = "Поддержать разработку Васька"
+    desc = f"Спасибо! {amount} ⭐ на развитие Васька (@Fifnid)."
+    invoice_payload = f"support:{uid}:{amount}:{int(time.time())}"
+    try:
+        link = await bot.create_invoice_link(
+            title=title[:32],
+            description=desc[:255],
+            payload=invoice_payload,
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label="Поддержка разработки", amount=amount)],
+        )
+    except Exception as e:
+        log.warning(f"create_invoice_link failed: {e}")
+        await relay_publish_support_error(uid, "Telegram не смог создать счёт на звёзды. Попробуй ещё раз позже.")
+        return
+    await relay_publish_support_link(uid, link, amount)
+
+
 async def relay_publish_progress(uid, percent, stage, cid=None):
     if not uid:
         return
@@ -683,6 +743,11 @@ async def relay_handle_payload(bot, payload):
         save_data(sync=False)
         sync_data_if_due()
         await relay_send_history(uid, payload.get("since_ts") or 0)
+        return
+    if kind == "support_invoice":
+        save_data(sync=False)
+        sync_data_if_due()
+        await relay_handle_support_invoice(bot, uid, payload)
         return
     if kind == "file_meta":
         upload_id = str(payload.get("upload_id") or "")
@@ -1560,6 +1625,30 @@ async def cmd_coin(msg: Message):
 async def cmd_dice(msg: Message):
     import random
     await msg.answer("🎲 Выпало: " + str(random.randint(1, 6)))
+
+
+@dp.pre_checkout_query()
+async def on_pre_checkout(q: PreCheckoutQuery):
+    try:
+        await q.answer(ok=True)
+    except Exception as e:
+        log.warning(f"pre_checkout answer failed: {e}")
+
+
+@dp.message(F.successful_payment)
+async def on_successful_payment(msg: Message):
+    sp = msg.successful_payment
+    total = int(getattr(sp, "total_amount", 0) or 0)
+    uid = msg.from_user.id if msg.from_user else msg.chat.id
+    DATA["stats"]["stars"] = DATA["stats"].get("stars", 0) + total
+    save_data(sync=False)
+    sync_data_if_due()
+    text = f"⭐ Спасибо за поддержку! Отправлено {total} ⭐ разработчику @Fifnid."
+    try:
+        await msg.answer(text)
+    except Exception as e:
+        log.warning(f"stars thanks tg failed: {e}")
+    await relay_publish_text(uid, "assistant", text)
 
 
 @dp.message(F.photo)
