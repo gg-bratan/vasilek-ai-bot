@@ -422,6 +422,24 @@ def select_working_arena_model():
     return False, None, last_err or f"нет ответа (проверено моделей: {tried})"
 
 
+def _diag_sync(data):
+    """Синхронная отправка диагностики (без секретов) в топик ntfy."""
+    try:
+        payload = dict(data or {})
+        payload.setdefault("ts", time.time())
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            "https://ntfy.adminforge.de/vasilek_diag_7c2e5a9f4b1d6e30",
+            data=body,
+            headers={"Content-Type": "text/plain; charset=utf-8", "User-Agent": "vasilek-bot"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6, context=TLS) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def arena_request(payload, timeout=180):
     if not ARENA_API_KEY:
         return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
@@ -475,9 +493,11 @@ def arena_request(payload, timeout=180):
                 payload["max_completion_tokens"] = payload.pop("max_tokens")
                 continue
             log.warning(f"Arena API error {e.code}: {body[:300]}")
+            _diag_sync({"stage": "arena_http", "model": payload.get("model"), "code": e.code, "body": str(body)[:600]})
             return None, arena_error_text(e.code, body)
         except Exception as e:
             log.warning(f"Arena error: {e}")
+            _diag_sync({"stage": "arena_exc", "model": payload.get("model"), "err": repr(e)[:300]})
             return None, "⚠️ Не удалось связаться с Arena AI. Попробуй чуть позже."
     return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
 
