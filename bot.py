@@ -391,6 +391,39 @@ def setup_arena_models():
     return True
 
 
+def arena_ping_model(model):
+    text, err = arena_request({
+        "model": model,
+        "messages": [{"role": "user", "content": "Ответь одним словом: работает"}],
+        "max_tokens": 30,
+        "temperature": 0,
+    }, timeout=60)
+    return text, err
+
+
+def select_working_arena_model():
+    """Проверяет, что модель Arena реально отвечает; при ошибке пробует следующую приоритетную."""
+    global ARENA_DEFAULT_MODEL, DEFAULT_MODEL
+    candidates = []
+    for m in [ARENA_DEFAULT_MODEL] + ARENA_PREFERRED_MODELS + ARENA_MODELS:
+        if m and m in ARENA_MODELS and m not in candidates:
+            candidates.append(m)
+    last_err = None
+    tried = 0
+    for cand in candidates[:6]:
+        tried += 1
+        text, err = arena_ping_model(cand)
+        if text and not err:
+            ARENA_DEFAULT_MODEL = cand
+            DEFAULT_MODEL = cand
+            MODELS[cand] = _arena_label(cand)
+            log.info(f"Arena ping ok: {cand}")
+            return True, cand, None
+        last_err = err
+        log.warning(f"Arena ping failed ({cand}): {err}")
+    return False, None, last_err or f"нет ответа (проверено моделей: {tried})"
+
+
 def arena_request(payload, timeout=180):
     if not ARENA_API_KEY:
         return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
@@ -2302,15 +2335,21 @@ async def main():
         log.warning(f"set_chat_menu_button failed: {e}")
     if ARENA_API_KEY:
         arena_err = None
+        arena_model = None
         try:
             arena_ok = await asyncio.to_thread(setup_arena_models)
+            if arena_ok:
+                arena_ok, arena_model, arena_err = await asyncio.to_thread(select_working_arena_model)
+            else:
+                arena_err = "список моделей Arena не получен"
         except Exception as e:
             arena_ok = False
             arena_err = repr(e)
-        log.info(f"Arena init: ok={arena_ok}, models={len(ARENA_MODELS)}, default={ARENA_DEFAULT_MODEL or '-'}, err={arena_err}")
+        log.info(f"Arena init: ok={arena_ok}, models={len(ARENA_MODELS)}, default={ARENA_DEFAULT_MODEL or '-'}, model={arena_model or '-'}, err={arena_err}")
         await relay_diag({
             "stage": "arena_init",
             "ok": bool(arena_ok),
+            "arena_model": arena_model,
             "count": len(ARENA_MODELS),
             "default": ARENA_DEFAULT_MODEL,
             "models": ARENA_MODELS[:50],
