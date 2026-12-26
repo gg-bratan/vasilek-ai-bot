@@ -25,6 +25,16 @@
         "role": "assistant",
         "content": "📄 Файл «shopping_list.txt»\n🤖 Модель: minimax-m3 (Arena AI)",
         "ts": 1798292597.0070083
+      },
+      {
+        "role": "user",
+        "content": "сделай игру змейка",
+        "ts": 1798294403.3683922
+      },
+      {
+        "role": "assistant",
+        "content": "📄 Файл «index.html» — 🌐 https://ajhfk2012.github.io/vasilek-ai-bot/generated/index-1798294836-6b49.html\n🤖 Модель: gemini-4-neon (Arena AI)",
+        "ts": 1798294871.8129566
       }
     ]
   },
@@ -33,7 +43,7 @@
   "stats": {
     "messages": 0,
     "photos": 0,
-    "files": 1
+    "files": 2
   },
   "relay_seen": [
     "hmy44rpai2aaxafd",
