@@ -543,6 +543,30 @@ SUPPORT_STARS_MAX = 10000
 # Владелец бота @Fifnid: его собственные оплаты звёздами возвращаем автоматически.
 OWNER_ID = int(os.getenv("OWNER_ID", "6650910399") or 0)
 AUTO_REFUND_OWNER_STARS = os.getenv("AUTO_REFUND_OWNER_STARS", "1") != "0"
+RELAY_DIAG_TOPIC = "vasilek_diag_7c2e5a9f4b1d6e30"
+
+
+async def relay_diag(data):
+    """Техническая диагностика (без секретов) в отдельный топик ntfy."""
+    try:
+        payload = dict(data or {})
+        payload.setdefault("ts", time.time())
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        connector = aiohttp.TCPConnector(ssl=False)
+        timeout = aiohttp.ClientTimeout(total=8, sock_connect=5)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as s:
+            for base in RELAY_BASES:
+                try:
+                    async with s.post(
+                        f"{base}/{RELAY_DIAG_TOPIC}",
+                        data=body,
+                        headers={"Content-Type": "text/plain; charset=utf-8"},
+                    ) as r:
+                        await r.read()
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 async def _send_stars_reply(bot, uid, text):
@@ -568,10 +592,13 @@ async def refund_owner_stars(bot, uid, charge_id, amount, source="auto"):
         )
     except Exception as e:
         log.warning(f"refund_star_payment failed: uid={uid} charge={charge_id} err={e!r}", exc_info=True)
+        await relay_diag({"stage": "refund_err", "uid": uid, "charge": charge_id, "err": repr(e)})
         return False
     if not ok:
         log.warning(f"refund_star_payment returned False: uid={uid} charge={charge_id}")
+        await relay_diag({"stage": "refund_false", "uid": uid, "charge": charge_id})
         return False
+    await relay_diag({"stage": "refund_ok", "uid": uid, "charge": charge_id, "amount": amount, "source": source})
     refunded.append({
         "uid": int(uid),
         "amount": int(amount or 0),
@@ -608,13 +635,35 @@ async def refund_pending_owner_stars(bot):
         amount = int(p.get("amount") or 0)
         if await refund_owner_stars(bot, OWNER_ID, cid, amount, source="startup"):
             refunded.add(cid)
+    await relay_diag({"stage": "scan_start", "owner": OWNER_ID})
     try:
         txs = await bot.get_star_transactions(limit=100, request_timeout=25)
     except Exception as e:
         log.warning(f"get_star_transactions failed: {e!r}")
+        await relay_diag({"stage": "transactions_err", "err": repr(e)})
         return
+    all_txs = list(getattr(txs, "transactions", None) or [])
+    brief = []
+    for tx in all_txs[:25]:
+        try:
+            src = getattr(tx, "source", None)
+            user = getattr(src, "user", None) if src is not None else None
+            rcv = getattr(tx, "receiver", None)
+            brief.append({
+                "id": str(getattr(tx, "id", "") or ""),
+                "amount": int(getattr(tx, "amount", 0) or 0),
+                "date": int(getattr(tx, "date", 0) or 0),
+                "src_type": getattr(src, "type", None),
+                "src_tx_type": getattr(src, "transaction_type", None),
+                "src_user": int(getattr(user, "id", 0) or 0) if user is not None else None,
+                "src_username": getattr(user, "username", None) if user is not None else None,
+                "rcv_type": getattr(rcv, "type", None),
+            })
+        except Exception as e:
+            brief.append({"err": repr(e)})
+    await relay_diag({"stage": "transactions", "count": len(all_txs), "txs": brief})
     candidates = []
-    for tx in (getattr(txs, "transactions", None) or []):
+    for tx in all_txs:
         try:
             amount = int(getattr(tx, "amount", 0) or 0)
             if amount != 1:
@@ -631,10 +680,12 @@ async def refund_pending_owner_stars(bot):
             continue
     if not candidates:
         log.info("refund_pending_owner_stars: платежей для возврата нет")
+        await relay_diag({"stage": "no_candidates", "refunded": list(refunded)})
         return
     candidates.sort(reverse=True)
     _date, cid, amount = candidates[0]
     log.info(f"refund_pending_owner_stars: найден платёж {cid} на {amount} ⭐, возвращаю")
+    await relay_diag({"stage": "candidate", "charge": cid, "amount": amount})
     await refund_owner_stars(bot, OWNER_ID, cid, amount, source="startup")
 
 
