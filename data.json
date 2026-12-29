@@ -189,6 +189,13 @@
       "charge_id": "stx5EnqOtxKJMS8onldpcUS9ZhbDh4ot8jTbaO3xaqm5sUyw0DtDW_hQSpQmoEems8wP8oINBjqgK13b2DV7O4A6kzTn98ijGM_NnUXwSBhYm_Pn5w8p-rQ5__8vHbEzs7O",
       "ts": 1798527462.4813266,
       "source": "instant"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 3,
+      "charge_id": "stxh_pJPtj0oovmMa1frCGlwxFVsW59kcWrD_dFaStzsBWaU73BOgs83tUhoCv8yVJomNkXikeGHliMp4qUUAlTjRaFuPKeX_biLcKit5ftb4k",
+      "ts": 1798547359.5021634,
+      "source": "startup"
     }
   ],
   "stars_payments": [
