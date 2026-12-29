@@ -1109,8 +1109,8 @@ async def relay_publish_support_error(uid, error):
 
 SUPPORT_STARS_MIN = 1
 SUPPORT_STARS_MAX = 10000
-# Цена генерации через Arena AI (игры, сайты, файлы, правки): 5 ⭐ за запрос.
-GEN_STARS_PRICE = int(os.getenv("GEN_STARS_PRICE", "5") or 5)
+# Цена генерации через Arena AI (игры, сайты, файлы, правки): 3 ⭐ за запрос.
+GEN_STARS_PRICE = int(os.getenv("GEN_STARS_PRICE", "3") or 3)
 # Служебный список ID (через запятую) для тестов без оплаты; в обычной работе пуст.
 GEN_FREE_IDS = {x.strip() for x in os.getenv("GEN_FREE_IDS", "").split(",") if x.strip()}
 # Владелец бота @Fifnid: его собственные оплаты звёздами возвращаем автоматически.
@@ -2763,7 +2763,7 @@ def _looks_like_edit_request(text):
     return bool(re.search(r"(отредакт|редакт|исправ|измен|добав|убери|удали|поменя|замени|переделай|обнови|дополни|вставь|сделай\s+\w+\s+(красивее|больше|лучше)|улучш|перекрас|расшир|поправ)", low))
 
 
-# ============================ Оплата генерации (5 ⭐) ============================
+# ============================ Оплата генерации (3 ⭐) ============================
 
 
 def _short_pid():
@@ -3047,7 +3047,7 @@ async def run_edit_flow(bot, chat_id, origin, instruction, page):
 
 
 async def start_generation_or_invoice(bot, uid, origin, text, page=None):
-    """Если включена бесплатная генерация (тест) — сразу запускает; иначе выставляет счёт 5 ⭐."""
+    """Если включена бесплатная генерация (тест) — сразу запускает; иначе выставляет счёт GEN_STARS_PRICE ⭐."""
     if _gen_is_free(uid):
         if page:
             _spawn_bg(run_edit_flow(bot, uid, origin, text, page))
