@@ -2184,8 +2184,19 @@ def _html_checks(content):
                     f.write(js)
                 res = subprocess.run([node, "--check", tmp], capture_output=True, text=True, timeout=20)
                 if res.returncode != 0:
-                    lines = (res.stderr or "").strip().splitlines()
-                    issues.append("ошибка синтаксиса JS: " + (lines[-1][:200] if lines else "node --check failed"))
+                    lines = [ln for ln in (res.stderr or "").strip().splitlines() if ln.strip()]
+                    best = ""
+                    for ln in lines:
+                        if "SyntaxError" in ln:
+                            best = ln
+                            break
+                    if not best:
+                        for ln in lines:
+                            if ln.strip().startswith("^"):
+                                best = ln
+                        if not best and lines:
+                            best = lines[0]
+                    issues.append("ошибка синтаксиса JS: " + (best[:240] if best else "node --check failed"))
             except Exception:
                 pass
             finally:
