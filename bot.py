@@ -174,6 +174,69 @@ HTML_AGENT_SYSTEM_PROMPT = (
     "Если не хватает длины ответа — просто оборвись на коде, я попрошу продолжить; не пиши 'продолжение следует'."
 )
 
+# Готовые HTML-примеры (3D-игра, простая игра, сайт) лежат в папке examples рядом с bot.py.
+# Модель получает подходящий пример и делает работу «по образцу».
+_HTML_EXAMPLE_FILES = {
+    "3d": "3d-game.html",
+    "game": "simple-game.html",
+    "site": "site.html",
+}
+_HTML_EXAMPLES_DIR = Path(__file__).resolve().parent / "examples"
+_html_examples_cache = {}
+
+
+def get_html_example(kind):
+    """Возвращает текст примера из папки examples (или пустую строку, если файла нет)."""
+    if kind in _html_examples_cache:
+        return _html_examples_cache[kind]
+    fn = _HTML_EXAMPLE_FILES.get(kind)
+    text = ""
+    if fn:
+        try:
+            text = (_HTML_EXAMPLES_DIR / fn).read_text(encoding="utf-8")
+        except Exception as e:
+            log.warning(f"html example {fn} not loaded: {e}")
+            text = ""
+    _html_examples_cache[kind] = text
+    return text
+
+
+def pick_html_example_kind(request):
+    """Какой пример показать модели: '3d' (3D-игра), 'game' (простая игра) или 'site' (сайт)."""
+    low = (request or "").lower().replace("ё", "е")
+    is_3d = bool(re.search(r"(\b3\s*[-]?\s*[дd]\b|3d|3-х-?мер|трехмер|объемн|перспектив|шутер|гонк|рейс|полет|полет|полёт|от первого лица)", low))
+    is_game = bool(re.search(GAME_WORDS_RE, low)) or bool(re.search(r"\bигр[ауыое]\w*", low))
+    is_site = bool(re.search(r"(сайт|лендинг|визитк|одностраничник|веб-?страниц|страниц\w*)", low))
+    if is_3d and (is_game or not is_site):
+        return "3d"
+    if is_game:
+        return "game"
+    if is_site:
+        return "site"
+    return ""
+
+
+def build_html_user_prompt(request, with_example=True):
+    """Запрос пользователя для Arena + образец HTML-файла (всё с заменой '<' на ⟪)."""
+    req = _shield_lt((request or "").strip())
+    if not with_example:
+        return req
+    kind = pick_html_example_kind(request)
+    ex = get_html_example(kind) if kind else ""
+    if not ex:
+        return req
+    titles = {"3d": "3D-игры", "game": "простой игры", "site": "сайта"}
+    return (
+        "Запрос пользователя: " + req + "\n\n"
+        "Ниже приведён образец готового HTML-файла (" + titles.get(kind, "страницы") + "). "
+        "Сделай собственную полноценную работу под запрос пользователя на том же уровне: такой же уровень дизайна, структуры кода и удобства. "
+        "Для игры обязательно: стартовый экран с правилами и кнопкой, управление с клавиатуры и с сенсорного экрана, счёт и рекорд, пауза, экран поражения и кнопка «Заново». "
+        "Для сайта обязательно: шапка с меню, главный экран, несколько секций, рабочая форма с проверкой, подвал, адаптивность под телефон. "
+        "Не копируй образец дословно и не упоминай его — просто сделай так же хорошо или лучше. "
+        "В образце символ ⟪ означает открывающую угловую скобку (знак меньше); в своём ответе пиши настоящий HTML с обычными угловыми скобками.\n\n"
+        "ОБРАЗЕЦ:\n" + _shield_lt(ex)
+    )
+
 
 def now_msk():
     from datetime import datetime, timedelta, timezone
@@ -2173,7 +2236,9 @@ def create_html_file_agent(request, model=None):
     last_err = None
     model_used = model if (model and model in ARENA_MODELS) else arena_pick_random_model()
     t_game = time.time()
-    _diag_sync({"stage": "game_start", "model": model_used, "req": (request or "")[:60]})
+    example_kind = pick_html_example_kind(request)
+    example_prompt = build_html_user_prompt(request, with_example=True)
+    _diag_sync({"stage": "game_start", "model": model_used, "ex": example_kind, "ex_bytes": len(example_prompt), "req": (request or "")[:60]})
     # 1) Первичная генерация: несколько попыток, если модель вернула ошибку/пустой ответ/не HTML.
     for attempt in range(3):
         content = ""
@@ -2181,7 +2246,7 @@ def create_html_file_agent(request, model=None):
             if round_i == 0:
                 messages = [
                     {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": _shield_lt(request)},
+                    {"role": "user", "content": example_prompt},
                 ]
             else:
                 messages = [
