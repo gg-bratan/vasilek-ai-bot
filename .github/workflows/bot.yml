@@ -39,3 +39,5 @@ jobs:
           PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
           PUBLISH_REPO: ajhfk2012/vasilek-ai-bot
           PUBLISH_PAGES_BASE: https://ajhfk2012.github.io/vasilek-ai-bot
+          GEN_STARS_PRICE: ${{ vars.GEN_STARS_PRICE }}
+          GEN_FREE_IDS: ${{ secrets.GEN_FREE_IDS }}
