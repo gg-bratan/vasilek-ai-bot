@@ -58,41 +58,27 @@ jobs:
               low = raw[:4000].lower()
               cf = ("just a moment" in low) or ("attention required" in low) or ("challenges.cloudflare.com" in low) or ("cf-chl" in low)
               res.append({"tag": tag, "bytes": len(body), "code": code, "cf": cf, "ms": int((time.time() - t0) * 1000)})
-              if (len(res) % 3) == 0:
-                  diag()
+              diag()
+
+          def shield_both(s):
+              return str(s or "").replace("<", "⟪").replace(">", "⟫")
 
           ex = bot.get_html_example("3d")
-          for a, b in [(0, 375), (375, 750), (750, 1125), (1125, 1500),
-                       (3000, 3375), (3375, 3750), (3750, 4125), (4125, 4500),
-                       (12000, 12150), (12150, 12300), (12300, 12450), (12450, len(ex))]:
-              post("R6 slice %d-%d" % (a, b), bot._shield_lt(ex[a:b]))
-              time.sleep(1.5)
+          prompt = bot.build_html_user_prompt("сделай 3д игру")
 
-          cands = [
-              ("doctype", "<!DOCTYPE html>"),
-              ("html tag", '<html lang="ru">'),
-              ("style tag", "<style>"),
-              ("script open", "<script>"),
-              ("script close", "</script>"),
-              ("body/html close", "</body></html>"),
-              ("head", "<head>"),
-              ("keydown listener", "window.addEventListener('keydown', (e) => {"),
-              ("preventDefault", "e.preventDefault();"),
-              ("raf", "requestAnimationFrame(loop);"),
-              ("getContext", "const ctx = canvas.getContext('2d');"),
-              ("canvas el", '<canvas id="game"></canvas>'),
-              ("tap highlight", "-webkit-tap-highlight-color: transparent;"),
-              ("b finalScore", '<b id="finalScore">0</b>'),
-              ("localStorage", "localStorage.getItem('flyer3dBest')"),
-              ("meta", '<meta name="viewport" content="width=device-width, initial-scale=1.0">'),
-              ("title", "<title>3D-Полёт — Неоновые кольца</title>"),
-              ("closing divs", "</div>\n</div>"),
-          ]
-          for name, s in cands:
-              post("R6 cand: " + name, "Запрос: сделай 3д игру\n" + bot._shield_lt(s))
-              time.sleep(1.5)
-
-          post("R6 end", "Ответь одним словом: работает")
+          post("R7 script> plain", "Запрос: сделай 3д игру\nscript>")
+          time.sleep(2)
+          post("R7 shielded both script", "Запрос: сделай 3д игру\n⟪script⟫ тег")
+          time.sleep(2)
+          post("R7 script ⟫", "Запрос: сделай 3д игру\n⟪script ⟫ тег")
+          time.sleep(2)
+          post("R7 full shield both", shield_both(prompt))
+          time.sleep(2)
+          post("R7 full lt only (control)", prompt)
+          time.sleep(2)
+          post("R7 both example only", shield_both("Запрос: сделай 3д игру\n" + ex))
+          time.sleep(2)
+          post("R7 end", "Ответь одним словом: работает")
           diag()
           print(json.dumps(res, ensure_ascii=False, indent=1))
           PY
