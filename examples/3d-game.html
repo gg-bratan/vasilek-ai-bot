@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D-Полёт — Неоновые кольца</title>
+<style>
+  :root { --bg:#05060f; --neon:#39f6ff; --pink:#ff4fd8; --gold:#ffd166; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body { background: radial-gradient(circle at 50% 30%, #101633 0%, var(--bg) 65%); color: #eaf6ff;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; overflow: hidden; user-select: none; }
+  #wrap { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+  #stage { position: relative; width: min(100vw, 720px); height: min(100vh, 900px); overflow: hidden; }
+  canvas { width: 100%; height: 100%; display: block; }
+  .hud { position: absolute; top: 12px; left: 14px; right: 14px; display: flex; justify-content: space-between;
+    font-size: 15px; letter-spacing: .4px; pointer-events: none; text-shadow: 0 0 8px rgba(57,246,255,.6); }
+  .hud b { color: var(--neon); }
+  .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; background: rgba(4,6,18,.8); }
+  .overlay.hidden { display: none; }
+  h1 { font-size: clamp(28px, 6vw, 46px); letter-spacing: 2px; text-transform: uppercase;
+    background: linear-gradient(90deg, var(--neon), var(--pink)); -webkit-background-clip: text; background-clip: text;
+    color: transparent; margin-bottom: 10px; }
+  .overlay p { max-width: 380px; line-height: 1.5; color: #b9c8ea; margin-bottom: 20px; }
+  button { cursor: pointer; border: 0; border-radius: 14px; padding: 14px 34px; font-size: 18px; font-weight: 700;
+    color: #04121f; background: linear-gradient(90deg, var(--neon), #7cf7c0); box-shadow: 0 0 24px rgba(57,246,255,.45);
+    transition: transform .12s; }
+  button:active { transform: scale(.96); }
+  .touch { position: absolute; bottom: 18px; left: 0; right: 0; display: flex; justify-content: space-between; padding: 0 18px; }
+  .touch button { width: 74px; height: 74px; border-radius: 50%; font-size: 26px; padding: 0; background: rgba(57,246,255,.16);
+    color: var(--neon); border: 1px solid rgba(57,246,255,.45); box-shadow: none; }
+  .touch button:active { background: rgba(57,246,255,.32); }
+  #pauseBtn { position: absolute; top: 46px; right: 14px; padding: 8px 14px; font-size: 14px; border-radius: 10px;
+    background: rgba(57,246,255,.12); color: var(--neon); border: 1px solid rgba(57,246,255,.35); box-shadow: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage">
+    <canvas id="game"></canvas>
+    <div class="hud"><span>Счёт: <b id="score">0</b></span><span>Рекорд: <b id="best">0</b></span><span>Жизни: <b id="lives">3</b></span></div>
+    <button id="pauseBtn">Пауза</button>
+    <div class="touch">
+      <button id="btnLeft" aria-label="Влево">◀</button>
+      <button id="btnRight" aria-label="Вправо">▶</button>
+    </div>
+    <div id="menu" class="overlay">
+      <h1>3D-Полёт</h1>
+      <p>Веди корабль сквозь неоновые кольца и уворачивайся от астероидов. Управление: стрелки ← → или A / D, на телефоне — кнопки внизу. Пробел — пауза.</p>
+      <button id="btnStart">Играть</button>
+    </div>
+    <div id="over" class="overlay hidden">
+      <h1>Полёт окончен</h1>
+      <p>Ты пролетел <b id="finalScore">0</b> колец. Рекорд: <b id="finalBest">0</b>.</p>
+      <button id="btnRestart">Заново</button>
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const livesEl = document.getElementById('lives');
+  const menuEl = document.getElementById('menu');
+  const overEl = document.getElementById('over');
+  const finalScoreEl = document.getElementById('finalScore');
+  const finalBestEl = document.getElementById('finalBest');
+  const btnStart = document.getElementById('btnStart');
+  const btnRestart = document.getElementById('btnRestart');
+  const btnLeft = document.getElementById('btnLeft');
+  const btnRight = document.getElementById('btnRight');
+  const pauseBtn = document.getElementById('pauseBtn');
+
+  let W = 480, H = 720;
+  function resize() {
+    const r = canvas.getBoundingClientRect();
+    W = Math.max(320, Math.round(r.width || 480));
+    H = Math.max(420, Math.round(r.height || 720));
+    canvas.width = W;
+    canvas.height = H;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  const FOV = 0.9;
+  const HALF_W = 2.4;
+  let best = 0;
+  try { best = parseInt(localStorage.getItem('flyer3dBest') || '0', 10) || 0; } catch (e) { best = 0; }
+  bestEl.textContent = best;
+
+  let state = 'menu';
+  let score = 0, lives = 3, speed = 0.55, dist = 0;
+  let playerX = 0, targetX = 0;
+  let rings = [], asteroids = [], stars = [];
+  let lastTime = 0;
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+
+  function spawnRing(z) {
+    const maxX = HALF_W - 0.9;
+    rings.push({ z: z, x: rnd(-maxX, maxX), r: rnd(0.75, 1.05), scored: false, hue: rnd(160, 320) });
+  }
+
+  function spawnAsteroid(z) {
+    const maxX = HALF_W - 0.5;
+    asteroids.push({ z: z, x: rnd(-maxX, maxX), y: rnd(-0.6, 0.9), r: rnd(0.22, 0.4), rot: rnd(0, 6.28), vr: rnd(-2, 2) });
+  }
+
+  function reset() {
+    score = 0; lives = 3; speed = 0.55; dist = 0;
+    playerX = 0; targetX = 0;
+    rings = []; asteroids = []; stars = [];
+    for (let i = 0; i < 70; i++) stars.push({ x: rnd(-HALF_W, HALF_W), y: rnd(-3, 6), z: rnd(0.2, 14) });
+    for (let i = 0; i < 7; i++) spawnRing(6 + i * 5);
+    spawnAsteroid(9);
+    scoreEl.textContent = '0';
+    livesEl.textContent = '3';
+  }
+
+  function project(x, y, z) {
+    const k = FOV / Math.max(0.05, z);
+    return { x: W / 2 + x * k * (W / 2), y: H * 0.62 + (y - 0.4) * k * (W / 2), k: k };
+  }
+
+  function draw() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#060818');
+    g.addColorStop(0.55, '#0d1230');
+    g.addColorStop(1, '#05060f');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    for (const s of stars) {
+      s.z -= speed * 0.012;
+      if (s.z < 0.15) { s.z = 14; s.x = rnd(-HALF_W, HALF_W); s.y = rnd(-3, 6); }
+      const p = project(s.x, s.y, s.z);
+      const r = Math.max(0.6, 2.2 * p.k);
+      ctx.fillStyle = 'rgba(180,230,255,' + Math.min(0.9, 0.25 + 1.6 / s.z) + ')';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, Math.min(r, 3), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = 'rgba(57,246,255,0.35)';
+    ctx.lineWidth = 2;
+    for (const side of [-1, 1]) {
+      const a = project(side * HALF_W, -1.2, 0.35);
+      const b = project(side * HALF_W, -1.2, 14);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+
+    for (const ring of rings) {
+      if (ring.z <= 0.12) continue;
+      const p = project(ring.x, 0.1, ring.z);
+      const rr = ring.r * p.k * (W / 2);
+      ctx.save();
+      ctx.strokeStyle = 'hsla(' + ring.hue + ', 95%, 68%, ' + Math.min(1, 2.4 / ring.z) + ')';
+      ctx.lineWidth = Math.max(2, 8 * p.k);
+      ctx.shadowColor = 'hsla(' + ring.hue + ', 95%, 65%, .9)';
+      ctx.shadowBlur = 18;
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, rr, rr * 1.05, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const a of asteroids) {
+      if (a.z <= 0.12) continue;
+      const p = project(a.x, a.y, a.z);
+      const rr = Math.max(2, a.r * p.k * (W / 2));
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(a.rot);
+      ctx.fillStyle = 'rgba(255,120,170,0.92)';
+      ctx.shadowColor = 'rgba(255,79,216,0.9)';
+      ctx.shadowBlur = 16;
+      ctx.beginPath();
+      ctx.moveTo(0, -rr);
+      ctx.lineTo(rr * 0.86, -rr * 0.2);
+      ctx.lineTo(rr * 0.5, rr);
+      ctx.lineTo(-rr * 0.72, rr * 0.62);
+      ctx.lineTo(-rr, -rr * 0.35);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const shipY = H * 0.82;
+    const shipX = W / 2 + playerX * (W / 2) * 0.42;
+    ctx.save();
+    ctx.translate(shipX, shipY);
+    ctx.shadowColor = 'rgba(57,246,255,0.95)';
+    ctx.shadowBlur = 22;
+    ctx.fillStyle = '#39f6ff';
+    ctx.beginPath();
+    ctx.moveTo(0, -26);
+    ctx.lineTo(19, 18);
+    ctx.lineTo(0, 9);
+    ctx.lineTo(-19, 18);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,209,102,0.95)';
+    ctx.beginPath();
+    ctx.arc(0, 12, 6 + Math.random() * 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    if (state === 'paused') {
+      ctx.fillStyle = 'rgba(4,6,18,0.6)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#eaf6ff';
+      ctx.font = '700 30px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Пауза', W / 2, H / 2);
+      ctx.font = '15px system-ui, sans-serif';
+      ctx.fillText('Нажми «Продолжить» или пробел', W / 2, H / 2 + 30);
+    }
+  }
+
+  function update(dt) {
+    const k = Math.min(2.5, dt * 60);
+    playerX += (targetX - playerX) * Math.min(1, 0.12 * k);
+    if (Math.abs(playerX) > HALF_W - 0.35) playerX = Math.sign(playerX) * (HALF_W - 0.35);
+
+    dist += speed * 0.017 * k;
+    speed = Math.min(2.4, 0.55 + dist * 0.018);
+
+    for (const ring of rings) {
+      ring.z -= speed * 0.017 * k;
+      if (!ring.scored && ring.z <= 0.28) {
+        ring.scored = true;
+        if (Math.abs(playerX - ring.x) <= ring.r * 0.72) {
+          score += 1;
+          scoreEl.textContent = score;
+          if (score > best) {
+            best = score;
+            bestEl.textContent = best;
+            try { localStorage.setItem('flyer3dBest', String(best)); } catch (e) {}
+          }
+        } else {
+          lives -= 1;
+          livesEl.textContent = lives;
+          if (lives <= 0) { gameOver(); return; }
+        }
+      }
+    }
+    rings = rings.filter((r) => r.z > 0.05);
+    let lastRingZ = 0;
+    for (const r of rings) if (r.z > lastRingZ) lastRingZ = r.z;
+    if (lastRingZ < 8.5) spawnRing(lastRingZ + rnd(4.5, 6.5));
+
+    for (const a of asteroids) {
+      a.z -= speed * 0.017 * k;
+      a.rot += a.vr * dt;
+      if (a.z <= 0.3 && a.z > -0.1) {
+        if (Math.abs(playerX - a.x) < a.r + 0.25 && Math.abs(a.y) < 0.6) {
+          a.z = -1;
+          lives -= 1;
+          livesEl.textContent = lives;
+          if (lives <= 0) { gameOver(); return; }
+        }
+      }
+    }
+    asteroids = asteroids.filter((a) => a.z > 0.05);
+    let lastAstZ = 0;
+    for (const a of asteroids) if (a.z > lastAstZ) lastAstZ = a.z;
+    if (lastAstZ < 9 && Math.random() < 0.02 * k) spawnAsteroid(lastAstZ + rnd(4, 7));
+  }
+
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    if (!lastTime) lastTime = ts || 0;
+    const dt = Math.min(0.05, (ts - lastTime) / 1000 || 0.016);
+    lastTime = ts || 0;
+    if (state === 'playing') update(dt);
+    if (state === 'playing' || state === 'paused') draw();
+  }
+
+  function startGame() {
+    reset();
+    state = 'playing';
+    menuEl.classList.add('hidden');
+    overEl.classList.add('hidden');
+    pauseBtn.textContent = 'Пауза';
+    lastTime = 0;
+  }
+
+  function gameOver() {
+    state = 'over';
+    finalScoreEl.textContent = score;
+    finalBestEl.textContent = best;
+    overEl.classList.remove('hidden');
+  }
+
+  function togglePause() {
+    if (state === 'playing') { state = 'paused'; pauseBtn.textContent = 'Продолжить'; }
+    else if (state === 'paused') { state = 'playing'; pauseBtn.textContent = 'Пауза'; lastTime = 0; }
+  }
+
+  btnStart.addEventListener('click', startGame);
+  btnRestart.addEventListener('click', startGame);
+  pauseBtn.addEventListener('click', togglePause);
+
+  btnLeft.addEventListener('pointerdown', (e) => { e.preventDefault(); targetX = Math.max(-(HALF_W - 0.35), targetX - 0.55); });
+  btnRight.addEventListener('pointerdown', (e) => { e.preventDefault(); targetX = Math.min(HALF_W - 0.35, targetX + 0.55); });
+
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (k === 'arrowleft' || k === 'a' || k === 'ф') targetX = Math.max(-(HALF_W - 0.35), targetX - 0.45);
+    else if (k === 'arrowright' || k === 'd' || k === 'в') targetX = Math.min(HALF_W - 0.35, targetX + 0.45);
+    else if (k === ' ' || k === 'p' || k === 'з') { if (state === 'playing' || state === 'paused') { e.preventDefault(); togglePause(); } }
+    else if (k === 'enter' && state !== 'playing') startGame();
+  });
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
