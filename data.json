@@ -220,6 +220,13 @@
       "charge_id": "stxh_pJPtj0oovmMa1frCGlwxFVsW59kcWrD_dFaStzsBWaU73BOgs83tUhoCv8yVJomNkXikeGHliMp4qUUAlTjRaFuPKeX_biLcKit5ftb4k",
       "ts": 1798547359.5021634,
       "source": "startup"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 3,
+      "charge_id": "stxPZjz44WDjfpwwXT2Y9qhY_695OzM4mfZwGA3eZSCJV8AGUcs6Bld9jK_Ef2bY9olAodsVXcnAVwd7l2VlUhltl3lp7w2giL7g3fdNMcMZ1c",
+      "ts": 1798558657.2236776,
+      "source": "startup"
     }
   ],
   "stars_payments": [
