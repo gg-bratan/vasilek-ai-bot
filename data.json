@@ -109,7 +109,7 @@
     "messages": 5,
     "photos": 0,
     "files": 3,
-    "stars": 6
+    "stars": 9
   },
   "relay_seen": [
     "hmy44rpai2aaxafd",
@@ -193,7 +193,8 @@
     "hmy8ojkbcsl58i77",
     "hmy8rbhqs4qsgrga",
     "hmy8rbkd3d4b7mbz",
-    "hmy8rcy86e16emrt"
+    "hmy8rcy86e16emrt",
+    "hmy8rfuz52z61z9p"
   ],
   "stars_refunded": [
     {
@@ -225,6 +226,13 @@
       "charge_id": "stxh_pJPtj0oovmMa1frCGlwxFVsW59kcWrD_dFaStzsBWaU73BOgs83tUhoCv8yVJomNkXikeGHliMp4qUUAlTjRaFuPKeX_biLcKit5ftb4k",
       "date": 1798547127.0268972,
       "username": "Fifnid"
+    },
+    {
+      "uid": 6650910399,
+      "amount": 3,
+      "charge_id": "stxPZjz44WDjfpwwXT2Y9qhY_695OzM4mfZwGA3eZSCJV8AGUcs6Bld9jK_Ef2bY9olAodsVXcnAVwd7l2VlUhltl3lp7w2giL7g3fdNMcMZ1c",
+      "date": 1798551970.6297398,
+      "username": "Fifnid"
     }
   ],
   "gen_pending": {
@@ -237,6 +245,16 @@
       "state": "running",
       "charge_id": "stxh_pJPtj0oovmMa1frCGlwxFVsW59kcWrD_dFaStzsBWaU73BOgs83tUhoCv8yVJomNkXikeGHliMp4qUUAlTjRaFuPKeX_biLcKit5ftb4k",
       "paid_ts": 1798547127.027627
+    },
+    "7295e3c0ec": {
+      "uid": 6650910399,
+      "origin": "tg",
+      "text": "Сделай мне пожалуйста крутую какую-нибудь 3D игру не знаю ну пожалуйста какой-нибудь",
+      "page": null,
+      "ts": 1798551922.4828856,
+      "state": "running",
+      "charge_id": "stxPZjz44WDjfpwwXT2Y9qhY_695OzM4mfZwGA3eZSCJV8AGUcs6Bld9jK_Ef2bY9olAodsVXcnAVwd7l2VlUhltl3lp7w2giL7g3fdNMcMZ1c",
+      "paid_ts": 1798551970.6304069
     }
   }
 }
