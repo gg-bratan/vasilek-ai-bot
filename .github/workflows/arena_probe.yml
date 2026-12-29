@@ -35,8 +35,8 @@ jobs:
               except Exception:
                   pass
 
-          def post(tag, user_content):
-              body = json.dumps({"model": "claude-opus-5-6", "messages": [{"role": "user", "content": user_content}], "max_tokens": 30, "temperature": 0}, ensure_ascii=False).encode("utf-8")
+          def post(tag, messages, max_tokens=30, temperature=0):
+              body = json.dumps({"model": "claude-opus-5-6", "messages": messages, "max_tokens": max_tokens, "temperature": temperature}, ensure_ascii=False).encode("utf-8")
               t0 = time.time()
               rq = urllib.request.Request(BASE + "/chat/completions", data=body, method="POST", headers={
                   "Authorization": f"Bearer {KEY}", "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "vasilek-bot"})
@@ -60,23 +60,23 @@ jobs:
               res.append({"tag": tag, "bytes": len(body), "code": code, "cf": cf, "ms": int((time.time() - t0) * 1000)})
               diag()
 
-          prompt = bot.build_html_user_prompt("сделай 3д игру", with_example=True)
-          ex = bot.get_html_example("3d")
-          print("example len", len(ex), "prompt len", len(prompt))
+          user_prompt = bot.build_html_user_prompt("сделай 3д игру", with_example=True)
+          sys_prompt = bot.HTML_AGENT_SYSTEM_PROMPT
+          msgs_bot = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
 
-          post("ping 87b", "Ответь одним словом: работает")
-          time.sleep(5)
-          post("plain 9000", "а" * 9000)
-          time.sleep(5)
-          post("plain 15000", "а" * 15000)
-          time.sleep(5)
-          post("shield ex 5000", "Запрос: сделай 3д игру. " + bot._shield_lt(ex[:5000]))
-          time.sleep(5)
-          post("shield ex 9000", "Запрос: сделай 3д игру. " + bot._shield_lt(ex[:9000]))
-          time.sleep(5)
-          post("shield ex full", prompt)
-          time.sleep(5)
-          post("ping after", "Ответь одним словом: работает")
+          for i in range(3):
+              post("R4 bot-style 8192 #%d" % (i + 1), msgs_bot, 8192, 0.35)
+              time.sleep(6)
+          for i in range(2):
+              post("R4 bot-style 30 #%d" % (i + 1), msgs_bot, 30, 0)
+              time.sleep(6)
+          for i in range(2):
+              post("R4 user-only 8192 #%d" % (i + 1), [{"role": "user", "content": user_prompt}], 8192, 0.35)
+              time.sleep(6)
+          for i in range(2):
+              post("R4 sys+short #%d" % (i + 1), [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "сделай 3д игру"}], 8192, 0.35)
+              time.sleep(6)
+          post("R4 ping", [{"role": "user", "content": "Ответь одним словом: работает"}], 30, 0)
           diag()
           print(json.dumps(res, ensure_ascii=False, indent=1))
           PY
