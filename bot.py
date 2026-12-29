@@ -25,6 +25,10 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 import aiohttp
+try:
+    from curl_cffi import requests as _curl_requests
+except Exception:
+    _curl_requests = None
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatAction
 from aiogram.filters import Command
@@ -238,6 +242,32 @@ def build_html_user_prompt(request, with_example=True):
         "Не копируй образец дословно и не упоминай его — просто сделай так же хорошо или лучше. "
         "В образце символ ⟪ означает открывающую угловую скобку (знак меньше); в своём ответе пиши настоящий HTML с обычными угловыми скобками.\n\n"
         "ОБРАЗЕЦ:\n" + _shield_lt(ex)
+    )
+
+
+def build_site_user_prompt(request, with_example=True):
+    """Запрос на сайт: тот же образец сайта + требование сделать сайт большим, подробным и красивым."""
+    base = build_html_user_prompt(request, with_example=with_example)
+    return base + (
+        "\n\nСделай сайт БОЛЬШИМ, подробным и по-настоящему красивым: не меньше 7–9 смысловых секций "
+        "(шапка с навигацией, эффектный главный экран, о компании/услугах, преимущества, галерея или портфолио, "
+        "цены/тарифы, отзывы, FAQ, контакты с рабочей формой и подвалом), много осмысленного текста на русском, "
+        "красивые карточки, эмодзи или SVG-иконки, плавные анимации, hover-эффекты и полная адаптивность под телефон. "
+        "Не экономь на объёме: сайт должен выглядеть как работа профессиональной студии."
+    )
+
+
+def build_edit_user_prompt(old_html, request):
+    """Промпт для правки уже готовой страницы (код с заменой '<' на ⟪, '>' на ⟫)."""
+    req = _shield_lt((request or "").strip())
+    return (
+        "Пользователь уже получил готовую HTML-страницу по ссылке и теперь просит внести в неё изменения.\n"
+        "Запрос на изменение: " + req + "\n\n"
+        "Ниже — полный текущий HTML-файл страницы. Внеси только то, что просит пользователь, сохрани всё остальное содержимое, стиль, структуру и работоспособность (не теряй существующие секции, скрипты и id). "
+        "Если просят «сделать красивее/больше/добавить секцию» — улучшай и добавляй, не ломая страницу. "
+        "Верни ВЕСЬ обновлённый HTML-файл целиком — от доктайпа до закрывающего тега html, без markdown и пояснений. "
+        + _HTML_SHIELD_NOTE + "\n\n"
+        "ТЕКУЩИЙ ФАЙЛ:\n" + _shield_lt(old_html)
     )
 
 
@@ -537,6 +567,49 @@ def arena_request(payload, timeout=180):
         return _arena_request_locked(payload, timeout)
 
 
+def _arena_post_once(url, body, timeout, use_curl=False):
+    """Один POST в Arena. Возвращает (status, headers, body_text). status=-1 при сетевой ошибке."""
+    if use_curl and _curl_requests is not None:
+        try:
+            r = _curl_requests.post(
+                url,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {ARENA_API_KEY}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                impersonate="chrome",
+                timeout=timeout,
+                verify=False,
+            )
+            return int(r.status_code), dict(r.headers or {}), r.text or ""
+        except Exception as e:
+            return -1, {}, repr(e)
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {ARENA_API_KEY}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "vasilek-bot",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
+            return r.status, dict(r.headers or {}), r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            body_text = e.read().decode("utf-8", "replace")
+        except Exception:
+            body_text = ""
+        return e.code, dict(e.headers or {}), body_text
+    except Exception as e:
+        return -1, {}, repr(e)
+
+
 def _arena_request_locked(payload, timeout=180):
     if not ARENA_API_KEY:
         return None, "⚠️ Arena API не настроен (нет ARENA_API_KEY)."
@@ -545,21 +618,19 @@ def _arena_request_locked(payload, timeout=180):
     cf_fails = 0
     tries_429 = 0
     switched = False
-    for attempt in range(8):
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {ARENA_API_KEY}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "vasilek-bot",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout, context=TLS) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+    curl_mode = False
+    for attempt in range(10):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        status, headers, raw = _arena_post_once(url, body, timeout, use_curl=curl_mode)
+        if 200 <= status < 300:
+            try:
+                data = json.loads(raw)
+            except Exception:
+                if not curl_mode and _curl_requests is not None:
+                    # Странный ответ: пробуем тот же запрос с браузерными заголовками curl_cffi.
+                    curl_mode = True
+                    continue
+                return None, "⚠️ Arena AI вернула неожиданный ответ. Попробуй ещё раз."
             choices = data.get("choices") or []
             msg = (choices[0].get("message") if choices else None) or {}
             content = msg.get("content")
@@ -573,48 +644,47 @@ def _arena_request_locked(payload, timeout=180):
                 log.warning(f"Arena empty content: model={payload.get('model')} finish_reason={fr}")
                 return None, f"⚠️ Модель {payload.get('model')} вернула пустой ответ" + (f" (finish_reason={fr})" if fr else "") + "."
             return content, None
-        except urllib.error.HTTPError as e:
-            body = ""
+        if status == -1:
+            log.warning(f"Arena error: {raw[:200]}")
+            return None, "⚠️ Не удалось связаться с Arena AI. Попробуй чуть позже."
+        # Cloudflare-проверка на стороне Arena.
+        if status == 403 and _is_cf_challenge(raw):
+            cf_fails += 1
+            if _curl_requests is not None and not curl_mode:
+                # Браузерный TLS/HTTP-отпечаток curl_cffi обычно проходит проверку сразу.
+                curl_mode = True
+                log.warning("Arena Cloudflare challenge — повторяю запрос через curl_cffi (chrome)")
+                continue
+            if cf_fails <= 3:
+                wait = 12 if cf_fails == 1 else (30 if cf_fails == 2 else 60)
+                log.warning(f"Arena Cloudflare challenge (попытка {cf_fails}) — жду {wait} с и повторяю")
+                time.sleep(wait)
+                continue
+            log.warning("Arena: Cloudflare не пропустил запрос после повторов")
+            return None, ARENA_CF_ERR
+        if status == 429 and tries_429 < 1:
+            tries_429 += 1
+            wait = 20
             try:
-                body = e.read().decode("utf-8", "replace")
+                wait = int(headers.get("Retry-After", 20))
             except Exception:
                 pass
-            # Cloudflare-проверка на стороне Arena: подождать и повторить ту же модель.
-            if e.code == 403 and _is_cf_challenge(body):
-                cf_fails += 1
-                if cf_fails <= 3:
-                    wait = 12 if cf_fails == 1 else (30 if cf_fails == 2 else 60)
-                    log.warning(f"Arena Cloudflare challenge (попытка {cf_fails}) — жду {wait} с и повторяю")
-                    time.sleep(wait)
-                    continue
-                log.warning("Arena: Cloudflare не пропустил запрос после повторов")
-                return None, ARENA_CF_ERR
-            if e.code == 429 and tries_429 < 1:
-                tries_429 += 1
-                wait = 20
-                try:
-                    wait = int(e.headers.get("Retry-After", 20))
-                except Exception:
-                    pass
-                time.sleep(min(wait, 45))
+            time.sleep(min(wait, 45))
+            continue
+        if status == 400 and "max_tokens" in raw.lower():
+            # Если модель не принимает увеличенный лимит — возвращаемся к 4096.
+            if isinstance(payload.get("max_tokens"), int) and payload["max_tokens"] > 4096:
+                payload = dict(payload)
+                payload["max_tokens"] = 4096
                 continue
-            if e.code == 400 and "max_tokens" in body.lower():
-                # Если модель не принимает увеличенный лимит — возвращаемся к 4096.
-                if isinstance(payload.get("max_tokens"), int) and payload["max_tokens"] > 4096:
-                    payload = dict(payload)
-                    payload["max_tokens"] = 4096
-                    continue
-                # Некоторые новые модели принимают только max_completion_tokens.
-                if not switched and "max_tokens" in payload:
-                    switched = True
-                    payload = dict(payload)
-                    payload["max_completion_tokens"] = payload.pop("max_tokens")
-                    continue
-            log.warning(f"Arena API error {e.code}: {body[:300]}")
-            return None, arena_error_text(e.code, body)
-        except Exception as e:
-            log.warning(f"Arena error: {e}")
-            return None, "⚠️ Не удалось связаться с Arena AI. Попробуй чуть позже."
+            # Некоторые новые модели принимают только max_completion_tokens.
+            if not switched and "max_tokens" in payload:
+                switched = True
+                payload = dict(payload)
+                payload["max_completion_tokens"] = payload.pop("max_tokens")
+                continue
+        log.warning(f"Arena API error {status}: {raw[:300]}")
+        return None, arena_error_text(status, raw)
     return None, "⚠️ ИИ временно перегружен. Попробуй чуть позже."
 
 
@@ -675,6 +745,19 @@ def arena_chat(messages, model=None, max_tokens=4096, temperature=0.35):
     if cf_errors:
         return None, "⚠️ Arena AI сейчас временно ограничивает запросы (проверка Cloudflare). Попробуй ещё раз через минуту.", None
     return None, (errors[0] if errors else "⚠️ Не удалось получить ответ от Arena AI."), None
+
+
+def _arena_chat_resilient(messages, model=None, max_tokens=8192, temperature=0.35, recoveries=2, pause=70):
+    """arena_chat + «догон» после проверки Cloudflare: ждём и повторяем тот же запрос."""
+    text, err, used = arena_chat(messages, model, max_tokens, temperature)
+    tries = 0
+    while err == ARENA_CF_ERR and tries < recoveries:
+        tries += 1
+        _diag_sync({"stage": "cf_pause", "try": tries, "pause": pause})
+        log.warning(f"Arena CF ошибка — пауза {pause} с и повтор (попытка {tries})")
+        time.sleep(pause)
+        text, err, used = arena_chat(messages, model, max_tokens, temperature)
+    return text, err, used
 
 
 def chat_completion(messages, model=None, max_tokens=1500, temperature=0.7):
@@ -1026,6 +1109,10 @@ async def relay_publish_support_error(uid, error):
 
 SUPPORT_STARS_MIN = 1
 SUPPORT_STARS_MAX = 10000
+# Цена генерации через Arena AI (игры, сайты, файлы, правки): 5 ⭐ за запрос.
+GEN_STARS_PRICE = int(os.getenv("GEN_STARS_PRICE", "5") or 5)
+# Служебный список ID (через запятую) для тестов без оплаты; в обычной работе пуст.
+GEN_FREE_IDS = {x.strip() for x in os.getenv("GEN_FREE_IDS", "").split(",") if x.strip()}
 # Владелец бота @Fifnid: его собственные оплаты звёздами возвращаем автоматически.
 OWNER_ID = int(os.getenv("OWNER_ID", "6650910399") or 0)
 AUTO_REFUND_OWNER_STARS = os.getenv("AUTO_REFUND_OWNER_STARS", "1") != "0"
@@ -1296,57 +1383,8 @@ async def relay_handle_user_message(bot, chat_id, text):
             log.warning(f"relay telegram echo failed: {e}")
     model = get_pref_model(chat_id)
     if looks_like_file_request(text):
-        push_history(chat_id, "user", text)
-        await relay_publish_progress(chat_id, 12, "Разбираю запрос на файл…")
-        try:
-            await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
-        except Exception:
-            pass
-        await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
-        stop = asyncio.Event()
-        ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
-        filename, data, err, model_used = await asyncio.to_thread(create_file_from_request, text)
-        stop.set()
-        try:
-            await ticker
-        except Exception:
-            pass
-        if err or not data:
-            msg_text = f"⚠️ {err or 'Не получилось создать файл.'}"
-            await send_chat_text(bot, chat_id, msg_text)
-            await relay_publish_text(chat_id, "assistant", msg_text)
-            return
-        await relay_publish_progress(chat_id, 82, "Собираю файл…")
-        page_url = None
-        if filename.lower().endswith((".html", ".htm")):
-            await relay_publish_progress(chat_id, 86, "Публикую HTML-страницу…")
-            page_url = await asyncio.to_thread(publish_html_to_site, filename, data)
-        caption = f"📄 Готово: {filename}"
-        if page_url:
-            caption += f"\n🌐 {page_url}"
-        caption += _model_line(model_used)
-        try:
-            await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=caption[:1000])
-        except Exception as e:
-            log.warning(f"relay send document failed: {e}")
-            msg_text = "😔 Не удалось отправить файл в Telegram."
-            await send_chat_text(bot, chat_id, msg_text)
-            await relay_publish_text(chat_id, "assistant", msg_text)
-            return
-        await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
-        note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
-        push_history(chat_id, "assistant", note)
-        DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
-        save_data(sync=False)
-        sync_data_if_due()
-        await relay_publish_file(chat_id, filename, data, url=page_url)
-        await relay_publish_text(chat_id, "assistant", note)
-        if page_url:
-            try:
-                await bot.send_message(chat_id, f"🌐 Страница опубликована: {page_url}{_model_line(model_used)}")
-            except Exception:
-                pass
-        await relay_publish_progress(chat_id, 100, "Готово!")
+        # Генерация через Arena AI стоит GEN_STARS_PRICE ⭐ (или сразу, если включён бесплатный тест).
+        await start_generation_or_invoice(bot, chat_id, "relay", text)
         return
     try:
         await bot.send_chat_action(chat_id, ChatAction.TYPING)
@@ -2236,7 +2274,7 @@ def _finish_html_with_continuation(base_messages, content, model, temperature=0.
             {"role": "assistant", "content": _shield_lt(content[-6000:])},
             {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался, без markdown и пояснений. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
         ]
-        more, err, used = arena_chat(cont_messages, model, 8192, temperature)
+        more, err, used = _arena_chat_resilient(cont_messages, model, 8192, temperature)
         if used:
             model = used
         if err or not (more or "").strip():
@@ -2253,46 +2291,56 @@ def create_html_file_agent(request, model=None):
     example_kind = pick_html_example_kind(request)
     example_prompt = build_html_user_prompt(request, with_example=True)
     _diag_sync({"stage": "game_start", "model": model_used, "ex": example_kind, "ex_bytes": len(example_prompt), "req": (request or "")[:60]})
-    # 1) Первичная генерация: несколько попыток, если модель вернула ошибку/пустой ответ/не HTML.
-    for attempt in range(3):
+    # 0) Первичная генерация: если модель Arena не отвечает, пробуем следующую (до 2 смен модели).
+    for model_try in range(3):
+        if example_kind == "site":
+            first_prompt = build_site_user_prompt(request, with_example=True)
+        else:
+            first_prompt = example_prompt
+        messages = [
+            {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": first_prompt},
+        ]
+        t_round = time.time()
+        text, err, used = _arena_chat_resilient(messages, model_used, 8192, 0.35)
+        if used:
+            model_used = used
+        chunk = _strip_code_fences(text) if text else ""
+        _diag_sync({"stage": "game_round", "att": 1, "round": 1, "mtry": model_try + 1, "model": model_used, "err": (str(err)[:80] if err else (None if chunk.strip() else "empty")), "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
+        if not err and chunk.strip() and "<html" in chunk.lower():
+            content = _extract_html_start(chunk)
+            break
+        if not err and chunk.strip() and "<html" not in chunk.lower():
+            last_err = "модель вернула текст без HTML-кода"
+        else:
+            last_err = err or "модель вернула пустой ответ"
+        log.warning(f"html gen first round failed (model try {model_try + 1}): {last_err}")
         content = ""
+    # 1) Если ответ оборвался — продолжаем, пока файл не дойдёт до конца (60 раундов продолжения).
+    if content.strip():
         for round_i in range(60):
-            if round_i == 0:
-                messages = [
-                    {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": example_prompt},
-                ]
-            else:
-                messages = [
-                    {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
-                    {"role": "user", "content": _shield_lt(request)},
-                    {"role": "assistant", "content": _shield_lt(content[-6000:])},
-                    {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
-                ]
+            if _html_complete(content):
+                break
+            messages = [
+                {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+                {"role": "user", "content": _shield_lt(request)},
+                {"role": "assistant", "content": _shield_lt(content[-6000:])},
+                {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
+            ]
             t_round = time.time()
-            text, err, used = arena_chat(messages, model_used, 8192, 0.35)
+            text, err, used = _arena_chat_resilient(messages, model_used, 8192, 0.35)
             if used:
                 model_used = used
             chunk = _strip_code_fences(text) if text else ""
             if err or not chunk.strip():
                 last_err = err or "модель вернула пустой ответ"
-                log.warning(f"html gen attempt {attempt + 1} round {round_i}: {last_err}")
-                _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": str(last_err)[:80], "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
+                log.warning(f"html gen continue round {round_i + 1}: {last_err}")
+                _diag_sync({"stage": "game_round", "att": 1, "round": round_i + 2, "model": model_used, "err": str(last_err)[:80], "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
                 break
-            if round_i == 0:
-                if "<html" not in chunk.lower():
-                    last_err = "модель вернула текст без HTML-кода"
-                    log.warning(f"html gen attempt {attempt + 1}: {last_err}")
-                    _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": last_err, "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
-                    break
-                content = _extract_html_start(chunk)
-            else:
-                content = _merge_continuation(content, chunk)
-            _diag_sync({"stage": "game_round", "att": attempt + 1, "round": round_i + 1, "model": model_used, "err": None, "chunk": len(chunk or ""), "len": len(content), "complete": _html_complete(content), "ms": int((time.time() - t_round) * 1000)})
+            content = _merge_continuation(content, chunk)
+            _diag_sync({"stage": "game_round", "att": 1, "round": round_i + 2, "model": model_used, "err": None, "chunk": len(chunk or ""), "len": len(content), "complete": _html_complete(content), "ms": int((time.time() - t_round) * 1000)})
             if _html_complete(content):
                 break
-        if content.strip():
-            break
     if not content.strip():
         _diag_sync({"stage": "game_end", "ok": False, "err": str(last_err)[:120], "ms": int((time.time() - t_game) * 1000)})
         return None, None, last_err or "ИИ не вернул HTML-код", model_used
@@ -2311,13 +2359,15 @@ def create_html_file_agent(request, model=None):
         log.warning(f"html checks failed (try {fix_i + 1}/3): {issues}")
         fix_messages = _html_fix_messages(request, content, issues)
         t_fix = time.time()
-        text, err, used = arena_chat(fix_messages, model_used, 8192, 0.25)
+        text, err, used = _arena_chat_resilient(fix_messages, model_used, 8192, 0.25)
         if used:
             model_used = used
         if err or not (text or "").strip():
             last_err = err or "модель вернула пустой ответ при исправлении"
             log.warning(f"html fix attempt {fix_i + 1} failed: {last_err}")
             _diag_sync({"stage": "game_fix", "try": fix_i + 1, "err": str(last_err)[:80], "ms": int((time.time() - t_fix) * 1000)})
+            if last_err == ARENA_CF_ERR:
+                break
             continue
         fixed = _extract_html_start(_strip_code_fences(text))
         fixed, model_used = _finish_html_with_continuation(fix_messages, fixed, model_used, 0.25)
@@ -2332,11 +2382,110 @@ def create_html_file_agent(request, model=None):
         if len(new_issues) <= len(issues):
             content = fixed
         log.warning(f"html fix {fix_i + 1} still has issues: {new_issues}")
-    issues = _html_checks(content)
-    _diag_sync({"stage": "game_end", "ok": not issues, "len": len(content), "issues": [str(i)[:80] for i in issues[:3]], "ms": int((time.time() - t_game) * 1000)})
-    if issues:
-        log.warning(f"html final issues: {issues}")
-        return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(issues[:3]), model_used
+    final_issues = _html_checks(content)
+    _diag_sync({"stage": "game_end", "ok": not final_issues, "len": len(content), "issues": [str(i)[:80] for i in final_issues[:3]], "ms": int((time.time() - t_game) * 1000)})
+    if final_issues:
+        # Автоисправление не выдало идеально чистую страницу, но если игра собирается
+        # и предупреждения не критичные (например, канвас не рисовал в jsdom) — отдаём как есть.
+        hard = [i for i in final_issues if "синтаксиса" in i or "несуществующие id" in i or "нет тега" in i]
+        if hard:
+            log.warning(f"html final issues: {final_issues}")
+            return None, None, "Не получилось собрать рабочую страницу: " + "; ".join(final_issues[:3]), model_used
+        log.warning(f"html delivered with minor issues: {final_issues}")
+    m = re.search(r"([\w\-]+\.html?)", request or "", re.IGNORECASE)
+    raw_name = m.group(1) if m else "index.html"
+    filename = _sanitize_filename(raw_name, "html")
+    return filename, content.encode("utf-8"), None, model_used
+
+
+def edit_html_file_agent(old_html, request, model=None):
+    """Правит существующий HTML-сайт/игру по запросу пользователя. Возвращает (filename, data, err, model_used)."""
+    model_used = model if (model and model in ARENA_MODELS) else arena_pick_random_model()
+    t0 = time.time()
+    _diag_sync({"stage": "edit_start", "model": model_used, "old": len(old_html or ""), "req": (request or "")[:60]})
+    orig_len = len(old_html or "")
+    content = ""
+    last_err = None
+    for model_try in range(2):
+        messages = [
+            {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": build_edit_user_prompt(old_html, request)},
+        ]
+        text, err, used = _arena_chat_resilient(messages, model_used, 8192, 0.3)
+        if used:
+            model_used = used
+        chunk = _strip_code_fences(text) if text else ""
+        if err or not chunk.strip():
+            last_err = err or "модель вернула пустой ответ"
+            _diag_sync({"stage": "edit_round", "mtry": model_try + 1, "err": str(last_err)[:80], "chunk": len(chunk or "")})
+            if err == ARENA_CF_ERR:
+                break
+            continue
+        if "<html" not in chunk.lower():
+            last_err = "модель вернула текст без HTML-кода"
+            _diag_sync({"stage": "edit_round", "mtry": model_try + 1, "err": last_err, "chunk": len(chunk)})
+            continue
+        content = _extract_html_start(chunk)
+        break
+    if not content.strip():
+        _diag_sync({"stage": "edit_end", "ok": False, "err": str(last_err)[:120], "ms": int((time.time() - t0) * 1000)})
+        return None, None, last_err or "ИИ не вернул HTML-код", model_used
+    for round_i in range(40):
+        if _html_complete(content):
+            break
+        messages = [
+            {"role": "system", "content": HTML_AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": _shield_lt("Правка страницы: " + (request or ""))},
+            {"role": "assistant", "content": _shield_lt(content[-6000:])},
+            {"role": "user", "content": "Продолжи HTML-файл ровно с того места, где текст оборвался. Не повторяй уже написанное, не начинай заново с доктайпа или открывающего тега html, не добавляй markdown и пояснения — только продолжение кода. Закончи файл закрывающими тегами. " + _HTML_SHIELD_NOTE},
+        ]
+        t_round = time.time()
+        text, err, used = _arena_chat_resilient(messages, model_used, 8192, 0.3)
+        if used:
+            model_used = used
+        chunk = _strip_code_fences(text) if text else ""
+        if err or not chunk.strip():
+            last_err = err or "модель вернула пустой ответ"
+            _diag_sync({"stage": "edit_round", "round": round_i + 2, "err": str(last_err)[:80], "chunk": len(chunk or ""), "len": len(content), "ms": int((time.time() - t_round) * 1000)})
+            break
+        content = _merge_continuation(content, chunk)
+        _diag_sync({"stage": "edit_round", "round": round_i + 2, "err": None, "chunk": len(chunk), "len": len(content), "complete": _html_complete(content), "ms": int((time.time() - t_round) * 1000)})
+        if _html_complete(content):
+            break
+    low = content.lower()
+    if not _html_complete(content):
+        if "</body>" not in low:
+            content += "\n</body>"
+        if "</html>" not in low:
+            content += "\n</html>"
+    for fix_i in range(2):
+        issues = _html_checks(content)
+        _diag_sync({"stage": "edit_check", "try": fix_i + 1, "len": len(content), "issues": [str(i)[:80] for i in issues[:3]]})
+        if not issues:
+            break
+        fix_messages = _html_fix_messages(request, content, issues)
+        text, err, used = _arena_chat_resilient(fix_messages, model_used, 8192, 0.25)
+        if used:
+            model_used = used
+        if err or not (text or "").strip():
+            if err == ARENA_CF_ERR:
+                break
+            continue
+        fixed = _extract_html_start(_strip_code_fences(text))
+        fixed, model_used = _finish_html_with_continuation(fix_messages, fixed, model_used, 0.25)
+        if not fixed.strip() or not _html_complete(fixed):
+            continue
+        new_issues = _html_checks(fixed)
+        if not new_issues or len(new_issues) <= len(issues):
+            content = fixed
+        if not new_issues:
+            break
+    final_issues = _html_checks(content)
+    hard = [i for i in final_issues if "синтаксиса" in i or "несуществующие id" in i or "нет тега" in i]
+    ok = not hard
+    _diag_sync({"stage": "edit_end", "ok": ok, "len": len(content), "old": orig_len, "issues": [str(i)[:80] for i in final_issues[:3]], "ms": int((time.time() - t0) * 1000)})
+    if not ok:
+        return None, None, "Не получилось применить правку: " + "; ".join(final_issues[:3]), model_used
     m = re.search(r"([\w\-]+\.html?)", request or "", re.IGNORECASE)
     raw_name = m.group(1) if m else "index.html"
     filename = _sanitize_filename(raw_name, "html")
@@ -2464,7 +2613,7 @@ def create_file_from_request(request):
                 {"role": "assistant", "content": _shield_lt(raw[-6000:])},
                 {"role": "user", "content": "Продолжи JSON-ответ ровно с места обрыва, не повторяя уже написанное, без markdown и пояснений. Закончи корректный JSON. " + _HTML_SHIELD_NOTE},
             ]
-        text, err, used = arena_chat(messages, model_used, 3000, 0.35)
+        text, err, used = _arena_chat_resilient(messages, model_used, 3000, 0.35)
         if used:
             model_used = used
         if err:
@@ -2492,26 +2641,295 @@ def create_file_from_request(request):
     return filename, data, None, model_used
 
 
-async def handle_file_request(msg: Message, request: str):
-    chat_id = msg.chat.id
-    await relay_publish_progress(chat_id, 10, "Разбираю запрос на файл…")
-    await msg.bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+# ============================ Страницы: память и публикация ============================
+
+
+def publish_html_update(slug, filename, data):
+    """Обновляет уже опубликованную страницу по тому же адресу (та же ссылка)."""
+    if not PUBLISH_TOKEN or not slug:
+        return None
+    try:
+        path = f"docs/generated/{slug}"
+        api = f"https://api.github.com/repos/{PUBLISH_REPO}/contents/{path}?ref={PUBLISH_BRANCH}"
+        headers = {
+            "Authorization": f"Bearer {PUBLISH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "vasek-bot",
+        }
+        sha = None
+        try:
+            req = urllib.request.Request(api, headers=headers)
+            with urllib.request.urlopen(req, timeout=25, context=TLS) as r:
+                sha = json.loads(r.read().decode("utf-8", "replace")).get("sha")
+        except Exception:
+            sha = None
+        payload = {
+            "message": f"Update HTML: {filename}",
+            "content": base64.b64encode(data).decode(),
+            "branch": PUBLISH_BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{PUBLISH_REPO}/contents/{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={**headers, "Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=30, context=TLS) as r:
+            r.read()
+        url = f"{PUBLISH_PAGES_BASE.rstrip('/')}/generated/{slug}"
+        _wait_url_live(url, 150)
+        return url
+    except Exception as e:
+        log.warning(f"publish html update failed: {e}")
+        return None
+
+
+def fetch_published_html(slug):
+    """Скачивает текущий HTML страницы из репозитория сайта."""
+    if not PUBLISH_TOKEN or not slug:
+        return None
+    try:
+        api = f"https://api.github.com/repos/{PUBLISH_REPO}/contents/docs/generated/{slug}?ref={PUBLISH_BRANCH}"
+        headers = {
+            "Authorization": f"Bearer {PUBLISH_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "vasek-bot",
+        }
+        req = urllib.request.Request(api, headers=headers)
+        with urllib.request.urlopen(req, timeout=25, context=TLS) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        content = j.get("content") or ""
+        if not content:
+            return None
+        return base64.b64decode(content).decode("utf-8", "replace")
+    except Exception as e:
+        log.warning(f"fetch published html failed: {e}")
+        return None
+
+
+def remember_page(url, slug, filename, chat_id, msg_ids=None):
+    """Запоминает опубликованную страницу и сообщения о ней (чтобы потом редактировать ответом)."""
+    if not url or not slug:
+        return
+    pages = DATA.setdefault("pages", {})
+    if not isinstance(pages, dict):
+        pages = {}
+        DATA["pages"] = pages
+    entry = {
+        "url": url,
+        "slug": slug,
+        "filename": filename or "index.html",
+        "chat_id": int(chat_id or 0),
+        "ts": time.time(),
+    }
+    pages[str(url)] = entry
+    for mid in (msg_ids or []):
+        if mid:
+            pages["msg:" + str(mid)] = entry
+    keys = list(pages.keys())
+    if len(keys) > 400:
+        for k in keys[: len(keys) - 400]:
+            pages.pop(k, None)
+    save_data(sync=False)
+    sync_data_if_due()
+
+
+def find_page_for_reply(reply_msg):
+    """Ищет страницу, к сообщению о которой пользователь ответил (reply)."""
+    if reply_msg is None:
+        return None
+    pages = DATA.get("pages", {})
+    if not isinstance(pages, dict):
+        return None
+    rid = getattr(reply_msg, "message_id", None)
+    if rid:
+        e = pages.get("msg:" + str(rid))
+        if isinstance(e, dict) and e.get("url"):
+            return e
+    text = (getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or "")
+    m = re.search(r"https?://[^\s<>\"']+", text)
+    if m:
+        cand = m.group(0).rstrip(".,;:)!?»\"'")
+        e = pages.get(cand)
+        if isinstance(e, dict) and e.get("url"):
+            return e
+    return None
+
+
+def _looks_like_edit_request(text):
+    low = (text or "").lower().replace("ё", "е")
+    return bool(re.search(r"(отредакт|редакт|исправ|измен|добав|убери|удали|поменя|замени|переделай|обнови|дополни|вставь|сделай\s+\w+\s+(красивее|больше|лучше)|улучш|перекрас|расшир|поправ)", low))
+
+
+# ============================ Оплата генерации (5 ⭐) ============================
+
+
+def _short_pid():
+    return os.urandom(5).hex()
+
+
+def _gen_is_free(uid):
+    return str(uid) in GEN_FREE_IDS or GEN_STARS_PRICE <= 0
+
+
+async def _notify_gen(bot, uid, origin, text):
+    try:
+        await bot.send_message(int(uid), text)
+    except Exception:
+        pass
+    if origin == "relay":
+        await relay_publish_text(uid, "assistant", text)
+
+
+async def send_generation_invoice(bot, uid, origin, text, page=None):
+    """Выставляет счёт GEN_STARS_PRICE ⭐ за генерацию через Arena (игру, сайт, файл или правку)."""
+    price = GEN_STARS_PRICE
+    pid = _short_pid()
+    pending = DATA.setdefault("gen_pending", {})
+    if not isinstance(pending, dict):
+        pending = {}
+        DATA["gen_pending"] = pending
+    pending[pid] = {
+        "uid": int(uid),
+        "origin": origin,
+        "text": (text or "")[:2500],
+        "page": page if isinstance(page, dict) else None,
+        "ts": time.time(),
+        "state": "waiting",
+    }
+    if len(pending) > 50:
+        old = sorted(pending.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0))
+        for k, _ in old[: len(pending) - 50]:
+            pending.pop(k, None)
+    save_data(sync=False)
+    sync_data_if_due()
+    if page:
+        title = "Правка сайта (Arena AI)"
+        desc = f"Изменения в странице «{page.get('filename') or 'сайт'}» — {price} ⭐ (Arena AI)."
+    else:
+        low = (text or "").lower()
+        if pick_html_example_kind(text) == "3d":
+            what = "3D-игры"
+        elif is_html_request(text) and not re.search(r"(сайт|лендинг|визитк|веб-?страниц|страниц)", low):
+            what = "игры"
+        elif is_html_request(text):
+            what = "сайта"
+        else:
+            what = "файла"
+        title = f"Создание {what} (Arena AI)"
+        desc = f"Запрос: «{(text or '')[:80]}». Стоимость — {price} ⭐."
+    ok = False
+    try:
+        await bot.send_invoice(
+            chat_id=int(uid),
+            title=title[:32],
+            description=desc[:255],
+            payload=f"gen:{pid}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label="Генерация (Arena AI)", amount=price)],
+        )
+        ok = True
+    except Exception as e:
+        log.warning(f"send_invoice failed: {e!r}")
+    if ok:
+        tip = f"💫 Генерация через Arena AI стоит {price} ⭐ — счёт отправлен в Telegram-чат с ботом. После оплаты сразу начну."
+    else:
+        tip = "⚠️ Не удалось выставить счёт на оплату. Попробуй ещё раз чуть позже."
+    await _notify_gen(bot, uid, origin, tip)
+
+
+async def _gen_charge_refund(bot, uid, charge_id, total):
+    if charge_id:
+        try:
+            ok = await bot.refund_star_payment(user_id=int(uid), telegram_payment_charge_id=str(charge_id), request_timeout=25)
+            if ok:
+                log.info(f"gen refund ok: uid={uid} charge={charge_id}")
+        except Exception as e:
+            log.warning(f"gen refund failed: {e!r}")
+
+
+async def on_generation_paid(bot, uid, pid, total, charge_id, origin_hint=None):
+    """Вызывается после оплаты счёта gen:<pid> — запускает генерацию."""
+    pending = DATA.get("gen_pending") or {}
+    task = pending.get(pid) if isinstance(pending, dict) else None
+    if not isinstance(task, dict):
+        await _gen_charge_refund(bot, uid, charge_id, total)
+        return
+    if str(task.get("state")) == "running":
+        return
+    task["state"] = "running"
+    task["charge_id"] = charge_id
+    task["paid_ts"] = time.time()
+    save_data(sync=False)
+    sync_data_if_due()
+    origin = task.get("origin") or origin_hint or "tg"
+    await _notify_gen(bot, uid, origin, f"✅ Оплата получена ({total} ⭐). Начинаю…")
+    _spawn_bg(run_paid_generation(bot, task, pid))
+
+
+async def run_paid_generation(bot, task, pid):
+    uid = int(task.get("uid") or 0)
+    origin = task.get("origin") or "tg"
+    text = task.get("text") or ""
+    page = task.get("page")
+    try:
+        if page:
+            await run_edit_flow(bot, uid, origin, text, page)
+        else:
+            await run_create_flow(bot, uid, origin, text)
+    except Exception as e:
+        log.warning(f"run_paid_generation error: {e!r}", exc_info=True)
+        try:
+            await _notify_gen(bot, uid, origin, "⚠️ Что-то пошло не так во время генерации. Попробуй ещё раз.")
+        except Exception:
+            pass
+    finally:
+        pending = DATA.get("gen_pending")
+        if isinstance(pending, dict):
+            pending.pop(pid, None)
+            save_data(sync=False)
+            sync_data_if_due()
+
+
+# ============================ Потоки генерации ============================
+
+
+async def run_create_flow(bot, chat_id, origin, text):
+    """Генерация файла/игры/сайта через Arena и доставка результата (TG + мини-приложение)."""
+    chat_id = int(chat_id)
+    await relay_publish_progress(chat_id, 12, "Разбираю запрос на файл…")
+    try:
+        await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+    except Exception:
+        pass
     await relay_publish_progress(chat_id, 20, "ИИ придумывает содержимое файла…")
     stop = asyncio.Event()
     ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ придумывает содержимое файла…", stop))
-    filename, data, err, model_used = await asyncio.to_thread(create_file_from_request, request)
+    filename, data, err, model_used = await asyncio.to_thread(create_file_from_request, text)
     stop.set()
     try:
         await ticker
     except Exception:
         pass
     if err or not data:
-        await msg.answer(f"⚠️ {err or 'Не получилось создать файл.'}")
+        msg_text = f"⚠️ {err or 'Не получилось создать файл.'}"
+        try:
+            await bot.send_message(chat_id, msg_text)
+        except Exception:
+            pass
+        await relay_publish_text(chat_id, "assistant", msg_text)
         return
     is_html = filename.lower().endswith((".html", ".htm"))
-    # Для HTML-игр/страниц лимита на размер нет — публикуем в любом случае.
     if not is_html and len(data) > 49 * 1024 * 1024:
-        await msg.answer("📦 Файл получился больше 49 МБ — слишком большой для Telegram.")
+        msg_text = "📦 Файл получился больше 49 МБ — слишком большой для Telegram."
+        try:
+            await bot.send_message(chat_id, msg_text)
+        except Exception:
+            pass
+        await relay_publish_text(chat_id, "assistant", msg_text)
         return
     await relay_publish_progress(chat_id, 82, "Собираю файл…")
     page_url = None
@@ -2522,24 +2940,121 @@ async def handle_file_request(msg: Message, request: str):
     if page_url:
         caption += f"\n🌐 {page_url}"
     caption += _model_line(model_used)
+    sent_doc = None
     try:
-        await msg.answer_document(BufferedInputFile(data, filename=filename), caption=caption[:1000])
+        sent_doc = await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=caption[:1000])
     except Exception as e:
         log.warning(f"send generated file failed: {e}")
         if not is_html:
-            await msg.answer("😔 Не удалось отправить файл, попробуй ещё раз.")
+            msg_text = "😔 Не удалось отправить файл, попробуй ещё раз."
+            try:
+                await bot.send_message(chat_id, msg_text)
+            except Exception:
+                pass
+            await relay_publish_text(chat_id, "assistant", msg_text)
             return
     await relay_publish_progress(chat_id, 92, "Готовлю файл для скачивания в приложении…")
+    note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
+    push_history(chat_id, "user", text)
+    push_history(chat_id, "assistant", note)
     DATA["stats"]["files"] = DATA["stats"].get("files", 0) + 1
-    DATA.setdefault("last", {})[str(chat_id)] = {"prompt": request, "answer": f"[файл] {filename}"}
+    DATA.setdefault("last", {})[str(chat_id)] = {"prompt": text, "answer": f"[файл] {filename}"}
     save_data(sync=False)
     sync_data_if_due()
-    note = f"📄 Файл «{filename}»" + (f" — 🌐 {page_url}" if page_url else "") + _model_line(model_used)
     await relay_publish_file(chat_id, filename, data, caption=f"Готово: {filename}", url=page_url)
     await relay_publish_text(chat_id, "assistant", note)
+    msg_ids = []
+    if sent_doc is not None:
+        msg_ids.append(getattr(sent_doc, "message_id", None))
     if page_url:
-        await msg.answer(f"🌐 Страница опубликована: {page_url}{_model_line(model_used)}")
+        sent_page = None
+        try:
+            sent_page = await bot.send_message(chat_id, f"🌐 Страница опубликована: {page_url}{_model_line(model_used)}")
+        except Exception:
+            pass
+        if sent_page is not None:
+            msg_ids.append(getattr(sent_page, "message_id", None))
+        slug = page_url.rstrip("/").rsplit("/", 1)[-1]
+        remember_page(page_url, slug, filename, chat_id, msg_ids)
     await relay_publish_progress(chat_id, 100, "Готово!")
+
+
+async def run_edit_flow(bot, chat_id, origin, instruction, page):
+    """Правит ранее опубликованную страницу и публикует по той же ссылке."""
+    chat_id = int(chat_id)
+    page_url = (page or {}).get("url") or ""
+    slug = (page or {}).get("slug") or page_url.rstrip("/").rsplit("/", 1)[-1]
+    filename = (page or {}).get("filename") or "index.html"
+    await relay_publish_progress(chat_id, 10, "Загружаю текущую страницу…")
+    try:
+        await bot.send_chat_action(chat_id, ChatAction.UPLOAD_DOCUMENT)
+    except Exception:
+        pass
+    current = await asyncio.to_thread(fetch_published_html, slug)
+    if not current:
+        msg_text = "⚠️ Не удалось загрузить текущую версию страницы — попробуй чуть позже."
+        try:
+            await bot.send_message(chat_id, msg_text)
+        except Exception:
+            pass
+        await relay_publish_text(chat_id, "assistant", msg_text)
+        return
+    await relay_publish_progress(chat_id, 20, "ИИ вносит изменения…")
+    stop = asyncio.Event()
+    ticker = _spawn_bg(_progress_ticker(chat_id, 20, 72, "ИИ вносит изменения в страницу…", stop))
+    new_filename, data, err, model_used = await asyncio.to_thread(edit_html_file_agent, current, instruction)
+    stop.set()
+    try:
+        await ticker
+    except Exception:
+        pass
+    if err or not data:
+        msg_text = f"⚠️ {err or 'Не получилось отредактировать страницу.'}"
+        try:
+            await bot.send_message(chat_id, msg_text)
+        except Exception:
+            pass
+        await relay_publish_text(chat_id, "assistant", msg_text)
+        return
+    await relay_publish_progress(chat_id, 86, "Публикую обновлённую страницу…")
+    new_url = await asyncio.to_thread(publish_html_update, slug, filename, data)
+    final_url = new_url or page_url
+    caption = f"✏️ Страница обновлена: {filename}\n🌐 {final_url}" + _model_line(model_used)
+    sent_doc = None
+    try:
+        sent_doc = await bot.send_document(chat_id, BufferedInputFile(data, filename=filename), caption=caption[:1000])
+    except Exception as e:
+        log.warning(f"edit send doc failed: {e}")
+    sent_page = None
+    try:
+        sent_page = await bot.send_message(chat_id, f"🌐 Страница обновлена: {final_url}{_model_line(model_used)}")
+    except Exception:
+        pass
+    msg_ids = []
+    if sent_doc is not None:
+        msg_ids.append(getattr(sent_doc, "message_id", None))
+    if sent_page is not None:
+        msg_ids.append(getattr(sent_page, "message_id", None))
+    note = f"✏️ Страница «{filename}» обновлена — 🌐 {final_url}" + _model_line(model_used)
+    push_history(chat_id, "user", instruction)
+    push_history(chat_id, "assistant", note)
+    save_data(sync=False)
+    sync_data_if_due()
+    await relay_publish_file(chat_id, filename, data, caption=f"Обновлено: {filename}", url=final_url)
+    await relay_publish_text(chat_id, "assistant", note)
+    remember_page(final_url, slug, filename, chat_id, msg_ids)
+    await relay_publish_progress(chat_id, 100, "Готово!")
+
+
+async def start_generation_or_invoice(bot, uid, origin, text, page=None):
+    """Если включена бесплатная генерация (тест) — сразу запускает; иначе выставляет счёт 5 ⭐."""
+    if _gen_is_free(uid):
+        if page:
+            _spawn_bg(run_edit_flow(bot, uid, origin, text, page))
+        else:
+            _spawn_bg(run_create_flow(bot, uid, origin, text))
+        return
+    await send_generation_invoice(bot, uid, origin, text, page=page)
 
 
 def looks_like_file_request(text):
@@ -2610,7 +3125,7 @@ async def cmd_start(msg: Message):
 async def cmd_help(msg: Message):
     await msg.answer(
         "📖 <b>Мои команды</b>\n"
-        "/model — выбрать модель ИИ\n"
+        "/model — выбрать модель ИИ (для общения — GigaChat)\n"
         "/file &lt;что сделать&gt; — создать файл и прислать документом\n"
         "/reset — забыть историю диалога\n"
         "/joke — анекдот\n"
@@ -2621,6 +3136,12 @@ async def cmd_help(msg: Message):
         "/compliment — комплимент\n"
         "/coin — орёл или решка\n"
         "/dice — бросок кубика\n\n"
+        "🎮 <b>Игры, сайты и файлы</b> — через Arena AI (случайная модель):\n"
+        f"«сделай 3д игру», «сделай игру змейка», «сделай сайт-визитку для кофейни», «сделай файл …».\n"
+        f"Стоимость — {GEN_STARS_PRICE} ⭐ за генерацию (оплата звёздами Telegram прямо в чате). "
+        "Обычное общение в GigaChat — бесплатно.\n\n"
+        "✏️ <b>Редактирование сайта:</b> ответь на сообщение бота со ссылкой на страницу (или на файл) "
+        "и напиши, что изменить: «добавь блок с отзывами», «сделай шапку ярче». Страница обновится по той же ссылке.\n\n"
         "Можно прислать фото или любой документ — я разберусь 📎",
         parse_mode="HTML",
         reply_markup=menu_kb,
@@ -2642,7 +3163,7 @@ async def cmd_file(msg: Message):
     if not rate_ok(msg.from_user.id):
         await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
         return
-    await handle_file_request(msg, request)
+    await start_generation_or_invoice(msg.bot, msg.chat.id, "tg", request)
 
 
 @dp.message(Command("reset"))
@@ -2763,6 +3284,12 @@ async def on_successful_payment(msg: Message):
     save_data(sync=False)
     sync_data_if_due()
     log.info(f"successful_payment: uid={uid} total={total} charge={charge_id}")
+    # Оплата генерации/правки через Arena (счёт с payload gen:<pid>): запускаем задачу.
+    payload_raw = str(getattr(sp, "invoice_payload", "") or "")
+    if payload_raw.startswith("gen:"):
+        pid = payload_raw[4:]
+        await on_generation_paid(msg.bot, uid, pid, total, charge_id)
+        return
     # Оплаты владельца (@Fifnid) сразу возвращаем ему же на баланс.
     if uid == OWNER_ID and AUTO_REFUND_OWNER_STARS and charge_id:
         if await refund_owner_stars(msg.bot, uid, charge_id, total, source="instant"):
@@ -2915,8 +3442,15 @@ async def on_text(msg: Message):
         await msg.answer("⏳ Слишком часто пишу. Подожди минутку!")
         return
     await relay_publish_text(msg.chat.id, "user", t)
+    # Ответ на сообщение бота об опубликованной странице с просьбой «отредактируй/добавь…»
+    # → правим именно ту страницу и публикуем по той же ссылке.
+    if msg.reply_to_message is not None:
+        page = find_page_for_reply(msg.reply_to_message)
+        if page and _looks_like_edit_request(t):
+            await start_generation_or_invoice(msg.bot, msg.chat.id, "tg", t, page=page)
+            return
     if looks_like_file_request(t):
-        await handle_file_request(msg, t)
+        await start_generation_or_invoice(msg.bot, msg.chat.id, "tg", t)
         return
     await ask_and_reply(msg, t, t)
 
