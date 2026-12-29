@@ -88,7 +88,8 @@
   "stats": {
     "messages": 4,
     "photos": 0,
-    "files": 2
+    "files": 2,
+    "stars": 3
   },
   "relay_seen": [
     "hmy44rpai2aaxafd",
@@ -153,7 +154,25 @@
     "hmy7gj6on96eq0c2",
     "hmy8coufq4od69bw",
     "hmy8crgoxq4ld29p",
-    "smy8ct6cnk087k2x"
+    "smy8ct6cnk087k2x",
+    "hmy8d08j1n3j4b24"
   ],
-  "stars_refunded": []
+  "stars_refunded": [
+    {
+      "uid": 6650910399,
+      "amount": 3,
+      "charge_id": "stx5EnqOtxKJMS8onldpcUS9ZhbDh4ot8jTbaO3xaqm5sUyw0DtDW_hQSpQmoEems8wP8oINBjqgK13b2DV7O4A6kzTn98ijGM_NnUXwSBhYm_Pn5w8p-rQ5__8vHbEzs7O",
+      "ts": 1798527462.4813266,
+      "source": "instant"
+    }
+  ],
+  "stars_payments": [
+    {
+      "uid": 6650910399,
+      "amount": 3,
+      "charge_id": "stx5EnqOtxKJMS8onldpcUS9ZhbDh4ot8jTbaO3xaqm5sUyw0DtDW_hQSpQmoEems8wP8oINBjqgK13b2DV7O4A6kzTn98ijGM_NnUXwSBhYm_Pn5w8p-rQ5__8vHbEzs7O",
+      "date": 1798527461.7231321,
+      "username": "Fifnid"
+    }
+  ]
 }
